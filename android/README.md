@@ -18,7 +18,7 @@ is locked, thinking levels, and start / switch / stop of the model. No browser i
 - Every text field asks the keyboard not to learn from, or keep a history of, what is typed
   (`IME_FLAG_NO_PERSONALIZED_LEARNING`). It is a request: the keyboard app decides whether to honour it.
 
-Runs on Android 8.0 and later. Tested on Android 15 (emulator, stock AOSP image).
+Runs on Android 8.0 and later. Tested on Android 15 (emulator, stock AOSP image) and in daily use on a Pixel 9 Pro XL.
 
 ## Build
 

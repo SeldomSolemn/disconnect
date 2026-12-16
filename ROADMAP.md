@@ -35,7 +35,7 @@ Every tier follows the same rules: all local, all private, zero telemetry.
   `llama-server`, listens on loopback only, and stores chats in SQLite on the user's own machine.
 - **Android app.** Plain Java, no Gradle, no AndroidX, no Google services. No server address is
   built in; the user builds and signs the app with their own key. Supports Android 8.0 and later;
-  tested on an Android 15 emulator.
+  tested on an Android 15 emulator and in daily use on a Pixel 9 Pro XL.
 - **Terminal client** for Linux.
 - **Access control.** One password (scrypt hash), per-address rate limiting, revocable sessions.
   The recommended setup puts the user's own TLS reverse proxy in front and optionally requires a
