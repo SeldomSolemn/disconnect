@@ -13,8 +13,8 @@ A reply is written by the server, not by the client. Lock the phone, lose signal
 reply keeps going, is saved, and the client picks it up where it was. Chats are stored on the machine that runs the
 gateway, in SQLite.
 
-Companion project: the llama.cpp build and patches this was developed against are at
-https://github.com/SeldomSolemn/qwen-llama-patches
+Companion project: the llama.cpp build and patches this was developed against (SolemnLlama) are at
+https://github.com/SeldomSolemn/SolemnLlama
 
 ## Privacy model
 
