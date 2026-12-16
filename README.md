@@ -1,4 +1,4 @@
-# qwen-chat
+# Disconnect
 
 A self-hosted chat gateway for a local [llama.cpp](https://github.com/ggml-org/llama.cpp) llama-server (written for
 Qwen4-35B-A3B, but it only needs llama-server's OpenAI-style API), with a native Android app and a terminal client.
