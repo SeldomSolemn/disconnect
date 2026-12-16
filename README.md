@@ -16,6 +16,14 @@ gateway, in SQLite.
 Companion project: the llama.cpp build and patches this was developed against (SolemnLlama) are at
 https://github.com/SeldomSolemn/SolemnLlama
 
+## Mission
+
+Every person has a right to knowledge. Disconnect works toward open, accessible, privacy-focused AI
+for everyone, especially disadvantaged and vulnerable people, across an accessibility ladder: models
+running on the phone itself, then budget GPUs, then mid-range GPUs, all local, all private, with zero
+telemetry, ending in a one-click setup. What works today and what is planned are set out in
+[ROADMAP.md](ROADMAP.md).
+
 ## Privacy model
 
 - **Zero telemetry.** No analytics, no crash reporting, no update checks and no calls to anyone else, in the
