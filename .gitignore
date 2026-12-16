@@ -1,0 +1,37 @@
+# machine-specific files (install scripts, host names, local config) never go in the repo
+/local/
+.env
+.env.*
+config.json
+*.local
+
+# signing keys and certificates
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+*.crt
+*.csr
+*.pass
+signing.*
+keystore.properties
+
+# build output, caches, local data
+build/
+dist/
+*.apk
+*.aab
+*.idsig
+__pycache__/
+*.pyc
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.bak
+*.bak*
+*.orig
+*.swp
+.DS_Store

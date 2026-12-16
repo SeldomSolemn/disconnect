@@ -1,0 +1,588 @@
+#!/usr/bin/env python3
+"""qchat: the chat in a terminal. A client of the chat server, like the phone app.
+
+    qchat login [URL]          sign in (asks for the password); the URL is remembered
+    qchat                      talk, in a new chat
+    qchat -c                   go on with the chat used last here      qchat --chat ID   with that chat
+    qchat "question"           ask once, print the answer, leave       (also: some-command | qchat "about this")
+    qchat -f notes.md -f a.py "question"     with text files
+    qchat chats | status | model MODE | model off | logout
+
+While talking, a line that starts with / is a command; /help lists them. Ctrl-C stops a reply,
+Ctrl-D leaves. A line that ends with \\ goes on in the next line.
+
+Only the Python standard library, and no connection to anything but the server you name.
+"""
+
+import argparse
+import getpass
+import http.client
+import json
+import os
+import select
+import ssl
+import sys
+import time
+import urllib.parse
+from pathlib import Path
+
+VERSION = "0.11.0"
+HOME = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "qchat"
+STATE = HOME / "session.json"
+TTY = sys.stdout.isatty()
+DIM, BOLD, WARN, OFF = ("\033[2m", "\033[1m", "\033[33m", "\033[0m") if TTY and not os.environ.get("NO_COLOR") else ("",) * 4
+
+
+class Failed(Exception):
+    pass
+
+
+def load_state():
+    try:
+        return json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state):
+    HOME.mkdir(parents=True, exist_ok=True)
+    os.chmod(HOME, 0o700)
+    tmp = STATE.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        json.dump(state, fh)
+    os.replace(tmp, STATE)
+
+
+class Server:
+    def __init__(self, state):
+        self.state = state
+        try:
+            url = urllib.parse.urlsplit(state.get("url") or "")
+            host, port = url.hostname, url.port
+        except ValueError:
+            raise Failed(f"{state.get('url')} is not an address. Like this: qchat login http://127.0.0.1:8642") from None
+        if url.scheme not in ("http", "https") or not host:
+            raise Failed("Not signed in. Run: qchat login URL   (like http://127.0.0.1:8642)")
+        self.https, self.host, self.port = url.scheme == "https", host, port
+        self.cookie = state.get("cookie")
+
+    def connect(self, timeout):
+        if not self.https:
+            return http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        context = ssl.create_default_context()
+        if self.state.get("cert"):  # a client certificate, for a server that asks for one: PEM files
+            context.load_cert_chain(self.state["cert"], self.state.get("key") or None)
+        return http.client.HTTPSConnection(self.host, self.port, timeout=timeout, context=context)
+
+    def headers(self, body=None):
+        headers = {"User-Agent": f"qchat/{VERSION}", "X-QC": "1"}
+        if self.cookie:
+            headers["Cookie"] = self.cookie
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        return headers
+
+    def call(self, method, path, body=None, timeout=60):
+        data = None if body is None and method == "GET" else json.dumps(body or {}).encode()
+        try:
+            conn = self.connect(timeout)
+            conn.request(method, path, data, self.headers(data))
+            resp = conn.getresponse()
+            raw = resp.read()
+        except (OSError, http.client.HTTPException) as exc:
+            raise Failed(f"The server at {self.state.get('url')} cannot be reached: {exc}") from None
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        set_cookie = resp.getheader("Set-Cookie")
+        if set_cookie and method == "POST" and path == "/api/login":
+            self.cookie = set_cookie.split(";", 1)[0]
+        try:
+            out = json.loads(raw) if raw else {}
+        except ValueError:
+            out = {}
+        if resp.status == 401 and path != "/api/login":
+            raise Failed("Not signed in (any more). Run: qchat login")
+        if resp.status >= 400:
+            raise Failed(out.get("error") or f"The server answered {resp.status}.")
+        return out
+
+    def events(self, chat_id, after=0):
+        """The events of the reply being written, one dict at a time, until it ends."""
+        conn = self.connect(120)
+        try:
+            conn.request("GET", f"/api/chats/{chat_id}/events?after={after}", headers=self.headers())
+            resp = conn.getresponse()
+            if resp.status != 200:
+                raise Failed(f"The server answered {resp.status}.")
+            for line in resp:
+                if line.startswith(b"data: "):
+                    yield json.loads(line[6:])
+        except (OSError, http.client.HTTPException) as exc:
+            raise Failed(f"The connection was lost: {exc}") from None
+        finally:
+            conn.close()
+
+
+# ---- showing a reply ---------------------------------------------------------------------------
+_FOLDER = None
+
+
+def folder():
+    """The folder qchat was opened in, which is all the model's file calls can reach (qchat_files.py, beside this file)."""
+    global _FOLDER
+    if _FOLDER is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("qchat_files", Path(__file__).resolve().parent / "qchat_files.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _FOLDER = module.Folder()
+    return _FOLDER
+
+
+def new_chat(server):
+    """A new chat. Where the server lets the model use files, it may read the folder here; it asks before it writes."""
+    chat = server.call("POST", "/api/chats")["chat"]
+    if getattr(server, "has_files", None) is None:
+        try:
+            server.has_files = any(s.get("key") == "files" for s in server.call("GET", "/api/tools?client=terminal", timeout=40)["sources"])
+        except Failed:
+            server.has_files = False
+    if server.has_files:
+        chat = server.call("PATCH", f"/api/chats/{chat['id']}", {"tools": {"files": "allow", "edit": "ask"}})["chat"]
+    return chat
+
+
+def file_answer(event, body):
+    """Adds to the answer for a call on the folder what carrying it out gave. Returns that text."""
+    text, failed = folder().run(event.get("call") or {})
+    body["result"] = text
+    if failed:
+        body["failed"] = True
+    return text
+
+
+def describe(call):
+    kind, label, query = call.get("kind", "web"), call.get("label", ""), call.get("q") or call.get("query") or ""
+    if kind == "files":
+        return {"List": "list", "Read": "read", "Search": "search the folder for", "Write": "write", "Edit": "change"}.get(label, label.lower()) + f" {query or 'the folder'}"
+    if kind == "web":
+        return f"search the web for: {query}"
+    if kind == "code":
+        return f"run this {label} script"
+    if kind == "location":
+        return "know where you are"
+    return f"use {label}"
+
+
+class Talk:
+    def __init__(self, server, chat_id=None, quiet=False, files=()):
+        self.server, self.chat_id, self.quiet = server, chat_id, quiet
+        self.files = list(files)
+        self.chat = None
+
+    def out(self, text):
+        sys.stdout.write(text)
+        sys.stdout.flush()
+
+    def note(self, text):
+        if not self.quiet:
+            print(f"{DIM}{text}{OFF}", file=sys.stderr if not TTY else sys.stdout, flush=True)
+
+    def ensure_chat(self):
+        if self.chat_id is None:
+            self.chat = new_chat(self.server)
+            self.chat_id = self.chat["id"]
+            self.remember()
+        elif self.chat is None:
+            self.chat = self.server.call("GET", f"/api/chats/{self.chat_id}")["chat"]
+
+    def remember(self):
+        state = load_state()
+        state["last_chat"] = self.chat_id
+        save_state(state)
+
+    def send(self, text, **more):
+        self.ensure_chat()
+        body = dict(more, local_files=True)
+        if text is not None:
+            body["content"] = text
+        if self.files:
+            body["attachments"], self.files = self.files, []
+        view = self.server.call("POST", f"/api/chats/{self.chat_id}/send", body)
+        self.chat = view.get("chat") or self.chat
+        return self.follow()
+
+    def follow(self, after=0):
+        """Shows the reply as it is written. Returns its final status."""
+        thinking = said = False
+        status = "done"
+        try:
+            for event in self.server.events(self.chat_id, after):
+                kind = event.get("t")
+                if kind == "r" and not self.quiet and TTY:
+                    if not thinking:
+                        self.out(DIM)
+                        thinking = True
+                    self.out(event.get("d", ""))
+                elif kind == "c":
+                    if thinking:
+                        self.out(OFF + "\n")
+                        thinking = False
+                    self.out(event.get("d", ""))
+                    said = True
+                elif kind == "phase" and event.get("v") == "waking":
+                    self.note("Waking the model…")
+                elif kind == "s":
+                    if thinking:
+                        self.out(OFF + "\n")
+                        thinking = False
+                    self.call_event(event)
+                elif kind == "compact" and not self.quiet:
+                    self.note("(the older part of the chat was turned into notes)")
+                elif kind == "end":
+                    status = event.get("status", "done")
+                    if thinking:
+                        self.out(OFF)
+                    if said or thinking:
+                        self.out("\n")
+                    stats = event.get("stats") or {}
+                    if event.get("error"):
+                        print(f"{WARN}{event['error']}{OFF}", file=sys.stderr)
+                    elif status == "stopped":
+                        self.note("Stopped.")
+                    elif stats.get("tok_s") and not self.quiet:
+                        self.note(f"{stats['tok_s']:.0f} tok/s · {stats.get('completion_tokens', '?')} tokens · {stats.get('total_s', 0):.0f} s")
+                    if event.get("next"):
+                        return self.follow()
+                    return status
+                elif kind == "idle":
+                    return status
+        except KeyboardInterrupt:
+            if thinking:
+                self.out(OFF)
+            self.out("\n")
+            try:
+                self.server.call("POST", f"/api/chats/{self.chat_id}/stop")
+            except Failed:
+                pass
+            self.note("Stopped.")
+            return "stopped"
+        return status
+
+    def call_event(self, event):
+        state, index = event.get("state"), event.get("i")
+        if state == "ask":
+            print(f"\n{BOLD}The model wants to {describe(event)}{OFF}")
+            if event.get("needs") == "files" and (event.get("call") or {}).get("name") in ("write_file", "edit_file"):
+                try:
+                    head, rows = folder().diff(event["call"]["name"], event["call"].get("args") or {}, 60)
+                    print(head + "\n" + "\n".join(rows))
+                except Exception as exc:  # the write will fail the same way and the model is told
+                    print(f"{WARN}{exc}{OFF}")
+            elif event.get("detail"):
+                print(event["detail"])
+            if event.get("note"):
+                print(f"{DIM}{event['note']}{OFF}")
+            answer = "n"
+            if sys.stdin.isatty():
+                try:
+                    answer = input("Allow? [y]es / [a]lways in this chat / [N]o: ").strip().lower()[:1]
+                except EOFError:
+                    answer = "n"
+            else:
+                self.note("Not allowed: there is nobody to ask (input is not a terminal).")
+            body = {"index": index, "allow": answer in ("y", "a")}
+            if answer == "a":
+                body["always"] = True
+            if body["allow"] and event.get("needs") == "files":
+                file_answer(event, body)
+            elif body["allow"] and event.get("needs"):
+                body["problem"] = "this is the terminal client on a computer, it has no position to give"
+            self.server.call("POST", f"/api/chats/{self.chat_id}/tool", body)
+        elif state == "need":
+            body = {"index": index, "allow": True}
+            if event.get("needs") == "files":
+                file_answer(event, body)
+            else:
+                body["problem"] = "this is the terminal client on a computer, it has no position to give"
+            self.server.call("POST", f"/api/chats/{self.chat_id}/tool", body)
+        elif state == "run":
+            self.note(f"[{describe(event)}…]")
+        elif state in ("done", "failed") and not self.quiet:
+            if event.get("error"):
+                self.note(f"[not done: {event['error']}]")
+            elif event.get("kind", "web") == "web":
+                for result in (event.get("results") or [])[:8]:
+                    self.note(f"  · {result.get('title') or result.get('url')}  {result.get('url', '')}")
+            elif event.get("out"):
+                lines = event["out"].splitlines()
+                self.note("\n".join("  " + line for line in lines[:12]) + ("\n  …" if len(lines) > 12 else ""))
+
+
+# ---- commands ----------------------------------------------------------------------------------
+def read_file(path):
+    p = Path(path).expanduser()
+    try:
+        text = p.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        raise Failed(f"{path} is not a text file.") from None
+    except OSError as exc:
+        raise Failed(f"{path}: {exc.strerror}") from None
+    return {"name": p.name, "text": text}
+
+
+def show_chats(server, limit=20):
+    chats = server.call("GET", "/api/chats")["chats"][:limit]
+    for n, chat in enumerate(chats, 1):
+        mark = "*" if chat.get("pinned") else " "
+        print(f"{n:3}{mark} {chat['id']}  {chat.get('title') or 'New chat'}{'  (writing)' if chat.get('live') else ''}")
+    return chats
+
+
+def show_status(server):
+    st = server.call("GET", "/api/status?busy=1")
+    state = st.get("state")
+    if state == "ready":
+        line = f"The model is {'asleep' if st.get('sleeping') else 'running'} in {st.get('mode') or 'an unknown'} mode"
+        line += f", {st['n_ctx']:,} tokens of context" if st.get("n_ctx") else ""
+        if "busy" in st:
+            line += ", answering now" if st["busy"] else ", idle"
+    else:
+        line = "The model is loading" if state == "loading" else "The model is not running"
+    print(line + ".")
+    if st.get("vram"):
+        print(f"Graphics memory: {st['vram']['used']:,} of {st['vram']['total']:,} MiB used.")
+    if st.get("control"):
+        print("Modes: " + ", ".join(st.get("modes") or []) + "   (qchat model MODE | qchat model off)")
+    return st
+
+
+def model(server, what):
+    if what in ("off", "stop"):
+        server.call("POST", "/api/model/stop")
+    else:
+        server.call("POST", "/api/model/start", {"mode": what, "replace": True})
+    seen = 0
+    while True:  # the launcher's own lines, until it is done
+        time.sleep(1)
+        job = server.call("GET", "/api/status").get("job") or {}
+        text = job.get("output") or ""
+        sys.stdout.write(text[seen:])
+        sys.stdout.flush()
+        seen = len(text)
+        if not job.get("running"):
+            break
+    show_status(server)
+
+
+HELP = """/new                 start a new chat            /chats             list chats
+/open N|ID           go to a chat of the list    /title TEXT        name this chat
+/file PATH           attach a text file to the next message
+/think [LEVEL]       how hard the model thinks (off, low, medium, high, …; no level: the server's own)
+/tools [SOURCE MODE] what the model may use here: MODE is off, ask or allow
+/redo                write the last reply again  /stop              stop a reply (also Ctrl-C)
+/context             what fills the context      /compact           turn the older part into notes now
+/model [MODE|off]    the model: state, start in a mode, stop
+/delete              delete this chat            /quit              leave (also Ctrl-D)"""
+
+
+def command(talk, line):
+    server = talk.server
+    name, _, arg = line[1:].partition(" ")
+    arg = arg.strip()
+    if name in ("quit", "q", "exit"):
+        raise EOFError
+    if name == "help":
+        print(HELP)
+    elif name == "new":
+        talk.chat_id = talk.chat = None
+        print("New chat.")
+    elif name == "chats":
+        talk.listed = show_chats(server)
+    elif name == "open":
+        listed = getattr(talk, "listed", None) or server.call("GET", "/api/chats")["chats"]
+        chat_id = listed[int(arg) - 1]["id"] if arg.isdigit() and 0 < int(arg) <= len(listed) else arg
+        view = server.call("GET", f"/api/chats/{chat_id}")
+        talk.chat_id, talk.chat = chat_id, view["chat"]
+        talk.remember()
+        for message in view["messages"][-6:]:
+            who = "you" if message["role"] == "user" else "model"
+            print(f"{BOLD}{who}:{OFF} {message.get('content') or ''}\n")
+        if view.get("live"):
+            talk.follow()
+    elif name == "file":
+        talk.files.append(read_file(arg))
+        print(f"Attached to the next message: {', '.join(f['name'] for f in talk.files)}")
+    elif name in ("title", "delete", "redo", "stop", "context", "compact") and talk.chat_id is None:
+        print("There is no chat yet: send a message first.")
+    elif name == "title":
+        talk.chat = server.call("PATCH", f"/api/chats/{talk.chat_id}", {"title": arg})["chat"]
+    elif name == "think":
+        talk.ensure_chat()
+        talk.chat = server.call("PATCH", f"/api/chats/{talk.chat_id}", {"effort": {"off": "none", "": None}.get(arg, arg or None)})["chat"]
+        print(f"Thinking: {talk.chat.get('effort') or 'the server default'}")
+    elif name == "tools":
+        sources = server.call("GET", "/api/tools?client=terminal")["sources"]
+        parts = arg.split()
+        if len(parts) == 2:
+            talk.ensure_chat()
+            body = {"web_search": {"allow": "auto"}.get(parts[1], parts[1])} if parts[0] == "web" else {"tools": {parts[0]: parts[1]}}
+            talk.chat = server.call("PATCH", f"/api/chats/{talk.chat_id}", body)["chat"]
+        modes = dict((talk.chat or {}).get("tools") or {})
+        for source in sources:
+            usable = "" if source.get("available") else f"   (not usable: {source.get('error')})"
+            print(f"  {source['key']:<22} {modes.get(source['key'], 'off'):<6} {source.get('label', '')}{usable}")
+        print("Change with: /tools SOURCE off|ask|allow")
+    elif name == "redo":
+        talk.send(None, regenerate=True)
+    elif name == "stop":
+        server.call("POST", f"/api/chats/{talk.chat_id}/stop")
+    elif name == "context":
+        info = server.call("GET", f"/api/chats/{talk.chat_id}/context")
+        used, size = info.get("used") or info.get("total"), info.get("n_ctx")
+        print(f"{used:,} of {size:,} tokens" if isinstance(used, int) and isinstance(size, int) else json.dumps(info, indent=1)[:1500])
+        for part in info.get("parts") or []:
+            if part.get("tokens"):
+                print(f"  {part.get('part')}: {part['tokens']:,}")
+    elif name == "compact":
+        server.call("POST", f"/api/chats/{talk.chat_id}/compact")
+        print("Writing notes on the older part of the chat…")
+    elif name == "model":
+        model(server, arg) if arg else show_status(server)
+    elif name == "delete":
+        server.call("DELETE", f"/api/chats/{talk.chat_id}")
+        talk.chat_id = talk.chat = None
+        print("Deleted. The next message starts a new chat.")
+    else:
+        print(f"No command called /{name}. /help lists them.")
+
+
+def full_screen(talk):
+    """The full-screen app (qchat_tui.py, beside this file). False when it cannot be used here."""
+    import importlib.util
+    path = Path(__file__).resolve().parent / "qchat_tui.py"
+    if not path.is_file() or os.environ.get("TERM", "dumb") == "dumb" or os.environ.get("QCHAT_PLAIN"):
+        return False
+    spec = importlib.util.spec_from_file_location("qchat_tui", path)
+    tui = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tui)
+    tui.run(sys.modules[__name__], talk.server, talk.chat_id, talk.files)
+    return True
+
+
+def interactive(talk):
+    if sys.stdin.isatty() and TTY and full_screen(talk):
+        return
+    try:
+        import readline  # noqa: F401  (line editing and history for input())
+    except ImportError:
+        pass
+    print(f"{DIM}qchat {VERSION} · {talk.server.state['url']} · /help for commands{OFF}")
+    while True:
+        try:
+            line = input(f"{BOLD}>{OFF} ")
+            while line.endswith("\\"):
+                line = line[:-1] + "\n" + input(f"{DIM}…{OFF} ")
+        except EOFError:
+            print()
+            return
+        except KeyboardInterrupt:
+            print()
+            continue
+        if not line.strip():
+            continue
+        try:
+            if line.startswith("/") and not line.startswith("//"):
+                command(talk, line.strip())
+            else:
+                talk.send(line)
+        except EOFError:
+            return
+        except (Failed, ValueError, IndexError, KeyError) as exc:
+            print(f"{WARN}{exc if isinstance(exc, Failed) else 'That did not work: ' + repr(exc)}{OFF}")
+
+
+def login(url, cert=None, key=None):
+    state = load_state()
+    if url:
+        scheme, colon, rest = url.partition(":")
+        if colon and scheme.lower() in ("http", "https"):
+            url = scheme.lower() + "://" + rest.lstrip("/")  # also http:host and http:/host, typed in a hurry
+        else:
+            # no scheme: this machine and private names over http, anything else over https
+            local = url.split("/")[0].rsplit(":", 1)[0] in ("127.0.0.1", "localhost", "[::1]")
+            url = ("http://" if local else "https://") + url
+        state = {"url": url.rstrip("/")}
+    if cert:
+        state["cert"], state["key"] = str(Path(cert).expanduser().resolve()), str(Path(key).expanduser().resolve()) if key else None
+    state.pop("cookie", None)
+    server = Server(state)
+    password = getpass.getpass(f"Password for {state['url']}: ") if sys.stdin.isatty() else sys.stdin.readline().rstrip("\n")
+    server.call("POST", "/api/login", {"password": password})
+    if not server.cookie:
+        raise Failed("The server did not sign us in.")
+    state["cookie"] = server.cookie
+    save_state(state)
+    print(f"Signed in. The session is kept in {STATE} (readable by you only).")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="qchat", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("-c", "--continue", dest="last", action="store_true", help="go on with the chat used last here")
+    parser.add_argument("--chat", metavar="ID", help="go on with the chat with this id (qchat chats lists them)")
+    parser.add_argument("-f", "--file", action="append", default=[], help="attach a text file (may be given several times)")
+    parser.add_argument("-q", "--quiet", action="store_true", help="print the answer only")
+    parser.add_argument("--cert", help="with login: client certificate (PEM), for a server that asks for one")
+    parser.add_argument("--key", help="with login: its key, when it is in a file of its own")
+    parser.add_argument("--version", action="version", version=f"qchat {VERSION}")
+    parser.add_argument("words", nargs="*", help="a question, or: login [URL] | logout | chats | status | model MODE|off")
+    args = parser.parse_args()
+    words = args.words
+    try:
+        if words[:1] == ["login"]:
+            return login(words[1] if len(words) > 1 else None, args.cert, args.key)
+        state = load_state()
+        server = Server(state)
+        if words == ["logout"]:
+            server.call("POST", "/api/logout")
+            state.pop("cookie", None)
+            save_state(state)
+            return print("Signed out.")
+        if words == ["chats"]:
+            return show_chats(server, 50) and None
+        if words == ["status"]:
+            return show_status(server) and None
+        if words[:1] == ["model"] and len(words) == 2:
+            return model(server, words[1])
+        chat_id = args.chat or (state.get("last_chat") if args.last else None)
+        talk = Talk(server, chat_id, args.quiet, [read_file(f) for f in args.file])
+        piped = ""
+        if not sys.stdin.isatty():
+            # with a question given, input is read only when something is there: a script's stdin may be a pipe nobody writes to
+            ready = not words or select.select([sys.stdin], [], [], 0.05)[0]
+            piped = sys.stdin.read() if ready else ""
+        if words or piped.strip():
+            question = " ".join(words)
+            if piped.strip():
+                talk.files.append({"name": "piped input", "text": piped}) if question else None
+                question = question or piped
+            talk.quiet = talk.quiet or not TTY
+            status = talk.send(question)
+            sys.exit(0 if status == "done" else 1)
+        interactive(talk)
+    except Failed as exc:
+        print(f"qchat: {exc}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except BrokenPipeError:  # the reader left (| head): nothing more to say
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()

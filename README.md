@@ -1,0 +1,402 @@
+# qwen-chat
+
+A self-hosted chat gateway for a local [llama.cpp](https://github.com/ggml-org/llama.cpp) llama-server (written for
+Qwen4-35B-A3B, but it only needs llama-server's OpenAI-style API), with a native Android app and a terminal client.
+One user, one password, no accounts. There is no web page: the server answers its API and nothing else.
+
+- `qwenchat/` is the gateway (Python, standard library only: nothing to install).
+- `android/` is the Android app (plain Java, no Gradle, no AndroidX, no Google services; see `android/README.md`).
+- `cli/qchat` is the client for a Linux terminal.
+- `deploy/` has a systemd user unit and an example Caddy site.
+
+A reply is written by the server, not by the client. Lock the phone, lose signal or close the terminal: the
+reply keeps going, is saved, and the client picks it up where it was. Chats are stored on the machine that runs the
+gateway, in SQLite.
+
+Companion project: the llama.cpp build and patches this was developed against are at
+https://github.com/SeldomSolemn/qwen-llama-patches
+
+## Privacy model
+
+- **Zero telemetry.** No analytics, no crash reporting, no update checks and no calls to anyone else, in the
+  server or in either client. Text written by the model cannot make a client call out either (remote images are
+  shown as links, never loaded). The only optional outbound call is web search, which is off by default and, when
+  turned on, goes to the search service named in `search_url` (see "Web search").
+- **Self-hosted.** The gateway listens on loopback. You decide how, and whether, to reach it from elsewhere. The
+  suggested way is your own reverse proxy with TLS (`deploy/Caddyfile.example`). Do not expose the plain port to
+  the internet.
+- **Login.** One password (scrypt hash), a rate limit per address, and revocable sessions held in a
+  `Secure`, `HttpOnly`, `SameSite=Strict` cookie.
+- **Your own app build.** The Android app has no server address built in, and you sign it with a key you create
+  on your own machine. For a stricter setup, make the proxy demand a client certificate (mutual TLS) and import
+  that certificate into the app: only a phone holding it can reach the login at all.
+- **No message text in logs.** The access log has method, path and status only.
+
+## Quick start
+
+    ./qwen-chat set-password      # once; at least 12 characters
+    ./qwen-chat serve             # http://127.0.0.1:8642
+
+This expects a llama-server at `http://127.0.0.1:8081` (change `upstream` below).
+
+As a service: copy `deploy/qwen-chat.service` to `~/.config/systemd/user/`, fix the `ExecStart` path to where you
+checked this repository out, then run `systemctl --user enable --now qwen-chat`.
+
+Other commands: `./qwen-chat sessions`, `./qwen-chat sign-out-all`, `./qwen-chat config`.
+
+### Reaching it from a phone
+
+1. Point a DNS name you control (written here as `chat.example.com`) at the machine that runs the proxy.
+2. Put the proxy in front of the gateway: edit `deploy/Caddyfile.example`, replace `chat.example.com`, and load
+   it into Caddy, which gets the TLS certificate for you. If the proxy is on another machine, the gateway still
+   listens on loopback; forward to it over a private network, not the open internet.
+3. Optional but recommended: require a client certificate at the proxy (the commented block in the Caddyfile).
+   Create a private CA and a client certificate with OpenSSL or your tool of choice, keep the CA key offline,
+   and put the client `.p12` on the phone.
+4. Build and install the app (below), open it, and type `https://chat.example.com`, the password, and the
+   client certificate if you use one.
+
+### Building the Android app
+
+    cd android
+    export JAVA_HOME=/path/to/a/jdk-17-or-newer
+    export ANDROID_SDK_ROOT=/path/to/Android/Sdk      # platforms;android-36, build-tools;36.1.0, platform-tools
+    ./build.sh                                        # -> build/qwen-chat-<version>.apk
+
+The first build creates a signing key and its random password in `$QWEN_CHAT_KEYDIR` (default
+`~/.config/qwen-chat/android/`, outside this repository and never committed). Keep a backup: Android only installs
+an update over the app when it is signed with the same key. See `android/README.md` for details.
+
+## Settings
+
+Defaults are in `qwenchat/config.py`. Override them in `~/.config/qwen-chat/config.json` (a JSON object, for example `{"upstream": "http://127.0.0.1:8081"}`) or with
+`QWEN_CHAT_<NAME>` environment variables.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `listen_host`, `listen_port` | `127.0.0.1`, `8642` | where the gateway listens; keep it on loopback |
+| `upstream` | `http://127.0.0.1:8081` | the llama-server |
+| `data_dir` | `~/.local/share/qwen-chat` | chats, sessions, password hash (`chat.db`, mode 600) |
+| `model_control` | `true` | allow start / switch / stop of the model from the clients |
+| `launcher` | `~/.local/bin/qwen-stack` | optional script you provide that starts the model: run as `launcher --<mode>` and `launcher --stop` with `QWEN_STACK_NO_UI=1`. Without one, set `model_control` to `false` |
+| `modes` | `short, everyday, desk, full` | the modes offered |
+| `max_tool_calls` | `300` | tool calls in one reply before it is stopped as going in circles |
+| `cookie_secure` | `true` | session cookie is `Secure` |
+| `trust_forwarded_for` | `true` | client address from `X-Forwarded-For`, only when the peer is loopback |
+| `web_search` | `false` | let the model search the web in chats where it is turned on (see below) |
+| `search_url` | `https://mcp.exa.ai/mcp` | the search service; it must speak the same protocol as Exa's endpoint |
+| `search_api_key` | empty | an Exa key, if you have one; the endpoint also answers without |
+| `search_results` | `5` | results asked for in one search (1 to 10) |
+| `code` | `false` | let the model run scripts in a sandbox, in chats where it is turned on (see below) |
+| `code_timeout`, `code_memory_mb`, `code_disk_mb` | `60`, `2048`, `256` | what one run may take: seconds, memory, and what a chat's work folder may hold |
+| `skills_dir` | `~/.config/qwen-chat/skills` | folders of your own instructions the model can load (see below) |
+| `mcp_servers` | `{}` | tool servers (MCP) the model may use (see below) |
+| `session_days` | `30` | a client stays signed in this long after its last use |
+| `max_output_tokens` | `16384` | default cap for one reply; changeable in the app's settings |
+| `compact_prompt` | empty | the message that asks the model for notes when a conversation is shortened; empty uses the one in `compact.py` |
+
+## Putting it on the internet
+
+The gateway is meant to sit behind a reverse proxy that does TLS. `deploy/Caddyfile.example` is a
+minimal Caddy site. The event stream of a reply (`/api/chats/<id>/events`) must not be buffered or
+compressed by the proxy.
+
+## What protects it
+
+- Without a session only the sign-in call and a health check answer. There are no pages to serve.
+- Password: scrypt hash. Five wrong tries from one address lock that address out for a minute,
+  doubling up to an hour.
+- Session: random 256-bit token in an `HttpOnly`, `SameSite=Strict`, `Secure`, `__Host-` cookie;
+  only its SHA-256 is stored. Sessions can be listed and revoked from the app or the command line.
+- Every request that changes something must carry a custom header and, when a browser sends
+  them, a matching `Origin` and `Sec-Fetch-Site: same-origin`, so a site open in a
+  browser cannot act here. (The app and the terminal client send only the custom header.)
+- Starting and stopping the model accepts a mode name from a fixed list and nothing else.
+- The access log has method, path and status. It never has message text.
+
+## How a reply flows
+
+`POST /api/chats/<id>/send` stores the message and starts a worker thread that streams
+`/v1/chat/completions` from llama-server. The worker appends every piece to an in-memory event list
+and saves the text every few seconds. Clients read `GET /api/chats/<id>/events?after=N`
+(server-sent events) and can reconnect at any event number. `GET /api/chats/<id>` returns the text
+so far plus the current event number, which is what a client uses when it comes back.
+
+A message can carry text files (`"attachments": [{"name": ..., "text": ...}]` in the send request).
+They are stored with the message and put in front of it, each as a named block, when the
+conversation is sent to the model. Saved prompts are a list of `{name, text}` in the settings
+(`PATCH /api/settings`), used by the app's `/name` commands; the gateway does not interpret them.
+
+Earlier thinking is not sent back to the model, only earlier answers. When a chat outgrows the
+model's context, the oldest messages are left out and the reply says so.
+
+## A model that sleeps
+
+llama-server can unload the model after a time without requests (`--sleep-idle-seconds`) and load
+it again for the next one. The gateway works with that:
+
+- `GET /api/status` asks llama-server only `/health` and `/props`, which it answers without waking
+  the model and without counting them as use. A sleeping model is reported as `"state": "ready"`
+  with `"sleeping": true`. Whether the model is answering a request right now (`"busy"`) comes from
+  `/slots`, which does count as use, so it is asked only for `GET /api/status?busy=1` (the app's
+  model sheet) and never while the model sleeps.
+- A message to a sleeping model wakes it first: the events start with `{"t": "phase", "v":
+  "waking"}`, and the reply goes on when the model is loaded. Stop works meanwhile.
+- The context figures of a chat are estimated while the model sleeps (`"exact": false`) instead of
+  waking it to count.
+
+The first reply after a sleep is slower twice over: the load itself, and the conversation has to be
+read again because the cache went with the model.
+
+## Long conversations (compaction)
+
+When the prompt for a reply would no longer fit (the window less the room kept for the reply), the
+model first writes notes on the older messages and is from then on given the notes in place of
+them. Nothing is deleted: every message stays in the chat, and `DELETE /api/chats/<id>/compact`
+goes back to the messages themselves. `compact.py` holds the rules and the wording; `gen.py` does it.
+
+- **Measured, not guessed.** The prompt is sized with llama-server's own template and tokenizer
+  (`/apply-template`, `/tokenize`), so the window is used up to the limit before anything happens.
+- **Nothing is read twice.** The request for the notes is the conversation exactly as the model was
+  last given it (same instructions, tools and thinking level) with one message added, so the
+  server's cache covers it and only the notes have to be written.
+- **Rarely.** The newest messages stay word for word, up to 30% of the room for a prompt, starting
+  at one of the user's messages. The rest is free again, and the cache stays valid until the next time.
+- **Notes build on notes.** The next time, the earlier notes are brought up to date, not written afresh.
+- **On request.** `POST /api/chats/<id>/compact` (optionally `{"focus": "..."}`) does it now; it
+  answers at once and `"compact"` in the chat's view says when it is done.
+- **If it fails**, or with `{"compact": false}` in `PATCH /api/settings`, the oldest messages are
+  left out of the request, as before.
+- Editing a message the notes cover drops the notes.
+
+The message that asks for the notes is `PROMPT` in `compact.py`; `"compact_prompt"` in the config
+replaces it. It is sent only for this purpose and never added to a conversation.
+
+## Context
+
+`GET /api/chats/<id>/context` says what fills the model's context window in a chat: tokens per part
+(instructions, the definitions of the tools that are on, your messages, attached files, replies,
+tool calls and their results, the thoughts of the last reply), counted with llama-server's `/tokenize`, plus whatever the server counted beyond
+those texts (the chat template's markers). When the model is not running the sizes are estimated from
+the length of the text and `"exact"` is false.
+
+## Web search
+
+The one thing here that talks to a host that is not yours, so it is off twice over: `web_search`
+must be set in the config, and then it must be turned on in a chat (`PATCH /api/chats/<id>` with
+`{"web_search": "ask"}` or `"auto"`; the app has a switch and `/web`). A chat starts with `"off"`.
+
+With `"ask"` the model has to ask first: when it wants to search, the reply stops, the events carry
+the query (`{"t": "s", "state": "ask", "i": n, "q": "..."}`) and nothing is sent anywhere until
+`POST /api/chats/<id>/search` answers with `{"index": n, "allow": true}`, `false`, or `true` with
+`"always": true` (which sets the chat to `"auto"`). The reply waits as long as it takes; a refusal
+is told to the model, which then answers without the search. With `"auto"` it searches unasked.
+A message sent with `"search": "allow"` (`POST /api/chats/<id>/send`) lifts the asking for the reply
+to that message only; the app's assistant panel sends it when the message itself asks for a search.
+
+In such a chat the request to llama-server carries one tool, `web_search(query)` (`gen.py`,
+`WEB_SEARCH_TOOL`); the model's own chat template turns that into its tool instructions. Nothing
+else is added to the prompt. When the model calls the tool, the gateway sends the query to the
+search service (`search.py`), gives the model the results, and lets it go on; at most six searches
+in one reply. The searches and what they returned are stored with the reply and sent along in later
+turns, so the model can still refer to them.
+
+What leaves the machine: the search terms the model writes (in an `"ask"` chat only those you
+allowed), and the API key if one is set. No chat
+text other than those terms, no cookie, no identifier. The terms are the model's choice, so they can
+contain words from the conversation. The app shows every search under the reply, with its sources.
+The gateway itself never fetches the pages; the excerpts come from the search service.
+
+
+## Tools
+
+Web search is one of four things the model can be given to use. All of them work the same way:
+
+| Source (key) | What it is | In the config |
+|---|---|---|
+| `web` | web search, above | `web_search` |
+| `code` | running scripts in a sandbox | `code` |
+| `skills` | reading your own instructions for a kind of task | a `skills_dir` with something in it |
+| `mcp:<name>` | the tools of one MCP server | `mcp_servers` |
+
+Nothing is offered to the model unless the server's config has it **and** the chat has it turned on.
+`GET /api/tools` lists what the server has; a chat's own choices are its `tools` map, changed with
+`PATCH /api/chats/<id>` and `{"tools": {"code": "ask", "mcp:files": "off"}}`. A mode is `"off"`,
+`"ask"` or `"allow"`. `PATCH /api/settings` with `{"tools_default": {...}}` sets what a new chat
+starts with (nothing, until you choose).
+
+With `"ask"` the reply stops before every call. The events carry what the model wants to do
+(`{"t": "s", "state": "ask", "i": n, "kind": "code", "label": "Python", "detail": "<the whole
+script>", "note": "..."}`) and nothing happens until `POST /api/chats/<id>/tool` answers with
+`{"index": n, "allow": true}`, `false`, or `true` with `"always": true`. "Always" sets the source to
+`"allow"` for this chat; for an MCP server it sets only the one tool that was asked about
+(`"mcp:files/read": "allow"`), so the server's other tools keep asking. Skills are only read, so
+they never ask.
+
+Each chat that has a tool on carries that tool's definition in the request to llama-server, and
+nothing else is added to the prompt. The definitions are in `tools.py` (`web_search`, `run_code`,
+`load_skill`); an MCP server's tools come with the names and descriptions the server gives them. If
+llama-server refuses a request because of a tool's parameter schema, the request is sent once more
+with the schemas reduced to their plain parts. One reply may make at most 40 calls in 30 rounds.
+Calls and what they returned are stored with the reply and sent along in later turns.
+
+### Running code
+
+Off unless `"code": true`. It needs [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`),
+and for the memory and process limits the user's systemd. The model gets `run_code(language, code)`
+with the interpreters found under `/usr/bin` (python3, bash, node). A run is a script inside a box:
+
+- **No network.** The box has a network namespace of its own with nothing in it. It cannot reach
+  the internet, your network, or this machine's own loopback (the gateway, the model server).
+- **None of your files.** It sees `/usr` read-only (the installed programs), a work folder of its
+  own chat at `/work` (`<data_dir>/work/<chat id>`, deleted with the chat), the skills folder
+  read-only, and an empty `/tmp`. There is no home folder in it, no `/etc` beyond a made-up
+  `passwd` and `group`, the linker cache and the time zone, no other chat's folder, none of the gateway's environment, no other process of yours.
+- **No privileges.** All capabilities dropped, a user namespace it cannot nest, nothing writable
+  outside `/work` and `/tmp`.
+- **Limits.** Time (`code_timeout`), memory without swap and 128 processes (a systemd scope),
+  file size, and the size of the work folder (`code_disk_mb`; a run that goes over is stopped and
+  the folder emptied). Over a limit the run is killed with everything it started.
+
+Text files attached in the chat are put in `/work/attached/` for it. With the chat on `"ask"`, the
+app shows the whole script before anything runs.
+
+What it is not: a virtual machine. The script talks to this machine's kernel like any program, so a
+kernel bug that lets an unprivileged program break out of namespaces would also let it out of the
+box. It can also use the processor fully for as long as a run lasts. `tests/test_sandbox.py` checks
+each of the claims above against the real box.
+
+### Skills
+
+A skill is a folder in `skills_dir` with a `SKILL.md` in it:
+
+    ~/.config/qwen-chat/skills/release-notes/SKILL.md
+
+    ---
+    name: release-notes
+    description: How release notes are written for our apps.
+    ---
+    Start with the version number as a heading. ...
+
+In a chat where skills are on, the model is told the names and descriptions and loads a skill's
+text with `load_skill(name)` when a task fits; other files in the folder can be read the same way
+(`load_skill(name, file)`), and code in the box finds the folder at `/skills`. A message can also
+bring a skill along whether or not skills are on: `"skill": "release-notes"` in the body of
+`send` attaches the instructions to that message like a file (the app: `/skill release-notes`).
+Nothing is written to the folder by the gateway.
+
+### MCP servers
+
+Tool servers are named in the config and nowhere else; no request to the API can add one.
+
+    "mcp_servers": {
+      "files":  {"command": ["npx", "-y", "@modelcontextprotocol/server-filesystem", "/srv/notes"]},
+      "wiki":   {"url": "http://127.0.0.1:9000/mcp", "headers": {"Authorization": "Bearer ..."}},
+      "search": {"url": "https://mcp.example.com/mcp", "remote": true, "tools": ["search"]}
+    }
+
+`command` starts a program and talks to it over its standard input and output (`env`, `cwd`
+optional); `url` is a server that speaks streamable HTTP. `tools` limits what is offered to the
+names listed; `timeout` is seconds per call (default 120). A `url` on another machine than this one
+or your own network is refused unless it says `"remote": true`, and the app then shows which host
+the call goes to. A server is started when it is first needed and restarted if it has died.
+
+Two things to know. A program started with `command` runs as you, **outside** the sandbox, with
+whatever it can do; the gateway only decides which of its tools the model may call and asks you
+first in `"ask"` chats. And what the model passes to a tool goes to that server: for a remote one
+that is another outside host besides the search service. Servers are told the client is called
+`qwen-chat`, nothing else.
+
+### Location
+
+Off unless `"location": true` is in the config. A chat with Location on offers the model one tool, `get_location`.
+The position is the phone's: the Android app gets it from Android's own location service when the model asks
+(and, with "Ask", after you said yes), and sends it with its answer to the call. Nothing is tracked or stored on
+the phone, and the app only asks for it while it is open.
+
+- **What the model is told** is one setting for all chats (`location_detail`, in the tools sheet): the *nearest
+  town* (with region, country, time zone and local time; the default) or the *exact coordinates*. With the
+  first, the app only asks Android for the approximate position, which Android blurs itself.
+- **Naming the place uses no network.** `qwenchat/geo.py` picks the nearest of about 34,000 places from
+  `qwenchat/data/cities.tsv` (GeoNames, CC BY 4.0; `data/make_cities.py` rebuilds it). The coordinates are not
+  written to the database: the stored call holds what the model was told.
+- With **web search on in the same chat**, the model can put the place into a search; the question says so.
+- "Allow" skips the question, not the phone: the reply waits until the open app has sent the position.
+- Only the Android app can supply a position; the terminal client answers that it has none.
+
+## Queue, steering, pins
+
+While a reply is being written, `POST /api/chats/<id>/send` with `"when": "queue"` keeps the message
+(up to 20 per chat) and sends it when the reply is done; `"when": "steer"` ends the reply where it
+is (a tool call that is running is finished first; the reply is kept and marked `stats.steered`)
+and sends the message right away. `DELETE /api/chats/<id>/queue/<n>` takes a waiting message back,
+`POST /api/chats/<id>/queue/<n>/now` steers with it. Stopping a reply, or a reply that fails, holds
+the queue until one of the waiting messages is sent by hand. The `end` event says `"next": true`
+when a waiting message was started; the events of that reply are numbered from 0 again.
+
+`PATCH /api/chats/<id>` with `{"pinned": true}` keeps a chat at the top of the list.
+
+## In a terminal
+
+`cli/qchat` is a client for Linux, one file, standard library only. It talks to this server like the phone app does
+and to nothing else.
+
+    qchat login http://127.0.0.1:8642      asks for the password; the session is kept in ~/.config/qchat (mode 600)
+    qchat                                  talk, full screen: formatted replies, coloured code, a box to type in.
+                                           /help lists the commands; Ctrl-C stops a reply, or leaves when
+                                           none is being written (cli/qchat_tui.py; QCHAT_PLAIN=1: line by line)
+    qchat -c                               go on with the last chat
+    qchat "question"                       ask once and print the answer (thinking is not printed when piped)
+    git diff | qchat "review this"         what is piped in goes along as a file;  -f FILE attaches more
+    qchat chats | status | model desk | model off
+
+Thinking, tool calls and long messages of yours are folded to a line each. Ctrl-O opens or folds all of them; Tab
+picks one block (Enter opens or folds just that one, Esc goes back to typing).
+
+### The folder it is opened in
+
+With `"files": true` in the server's config, the model can work with the folder `qchat` was started in: list it, read
+and search its text files, and create or change files. `qchat` itself carries these calls out, so the gateway never
+touches the files, and every path is held inside that folder (links that lead out of it are refused). A new chat made
+in `qchat` starts with reading allowed and writing asked about: each write shows what would change and waits for
+y, a (always in this chat) or n. `/tools files off|ask|allow` and `/tools edit off|ask|allow` change that; Shift-Tab
+never switches writing to "without asking". Other clients are neither shown nor offered these tools.
+
+While a reply runs, a line under the conversation says what is going on (reading, thinking, writing, running a tool),
+for how long and how many tokens so far; each finished step keeps its time and tokens. The bottom line shows how the
+tools of the chat are set (Shift-Tab cycles off, ask first, without asking) and how full the context is. Text marked
+with the mouse is copied to the clipboard; the wheel scrolls the conversation.
+
+The full-screen look can follow a theme file: `~/.config/qchat/theme.json` gives colours (`#rrggbb` for accent,
+accent2, code, string, keyword, number, warn, user, text, dim, bar_fg, bar_bg) and words (app, you, prompt, tool,
+empty, thinking, thought). Without that file it uses the terminal's own colours. A change to the file shows in an open qchat within two
+seconds.
+
+A call the model wants to make is asked about in the terminal (yes / always in this chat / no); without a terminal
+it is refused. It cannot give a position: a call for the location is answered with that.
+
+## Tests
+
+    python3 -m unittest discover -s tests
+
+`tests/fake_llama.py` is a stand-in model server; the tests run the real gateway against it. Web
+search is tested against a stand-in search service inside the tests and MCP against
+`tests/fake_mcp.py`; no test goes to the internet. `tests/test_sandbox.py` tries the box for running
+code directly (skipped where bubblewrap is missing).
+
+## Layout
+
+    qwenchat/   config.py  db.py  auth.py  gen.py (reply worker)  search.py (web search)  context.py (what fills the window)
+                tools.py (what the model may use, skills)  sandbox.py (the box for running code)  mcp.py (tool servers)
+                compact.py (notes in place of older messages)
+                model.py (start/stop)
+                app.py (HTTP)
+    cli/        qchat, the terminal client
+    android/    the Android app (plain Java, built by a script; see android/README.md)
+    deploy/     systemd user unit, example proxy site
+    local/      machine-specific files; ignored by git
+
+## Licence and credits
+
+MIT, see `LICENSE`. The place list in `qwenchat/data/cities.tsv` is derived from GeoNames (https://www.geonames.org/),
+licensed CC BY 4.0. The Android app bundles commonmark-java (BSD 2-Clause, `android/libs/commonmark.LICENSE`).

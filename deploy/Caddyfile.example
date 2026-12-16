@@ -1,0 +1,27 @@
+# Example site for Caddy in front of qwen-chat. Replace chat.example.com.
+# The gateway has its own sign-in; this adds TLS and keeps the event stream unbuffered.
+chat.example.com {
+	# Optional but recommended: mutual TLS. Only clients holding a certificate issued by your own CA
+	# (for example the one imported into the Android app) can even reach the login.
+	# tls {
+	#	client_auth {
+	#		mode require_and_verify
+	#		trust_pool file /etc/caddy/client-ca.pem
+	#	}
+	# }
+
+	header X-Robots-Tag "noindex, nofollow, noarchive"
+
+	# compress everything except the live stream of a reply
+	@compress not path /api/chats/*/events
+	encode @compress zstd gzip
+
+	reverse_proxy 127.0.0.1:8642 {
+		flush_interval -1
+		transport http {
+			read_timeout 1h
+			write_timeout 1h
+			dial_timeout 10s
+		}
+	}
+}

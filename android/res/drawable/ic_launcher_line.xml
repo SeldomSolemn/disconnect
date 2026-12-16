@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The app's icon: white lines on nothing, on the grid of the Arcticons icon pack (48 units, lines one unit wide).
+     A plain drawing and not an adaptive icon, because Android paints those on black. It is the icon of the whole
+     app, which is the one some launchers show; the main screen has the adaptive one, for the recent apps. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="48dp" android:height="48dp" android:viewportWidth="72" android:viewportHeight="72">
+    <group android:translateX="-18" android:translateY="-18">
+        <path android:strokeColor="#FFFFFF" android:strokeWidth="1.5" android:strokeLineJoin="round" android:strokeLineCap="round" android:pathData="M36,33h36a8,8 0,0 1,8 8v19a8,8 0,0 1,-8 8H53.5L42,78.5V68H36a8,8 0,0 1,-8 -8V41a8,8 0,0 1,8 -8z" />
+        <path android:fillColor="#FFFFFF" android:pathData="M43,50.5m-1.9,0a1.9,1.9 0,1 1,3.8 0a1.9,1.9 0,1 1,-3.8 0M54,50.5m-1.9,0a1.9,1.9 0,1 1,3.8 0a1.9,1.9 0,1 1,-3.8 0M65,50.5m-1.9,0a1.9,1.9 0,1 1,3.8 0a1.9,1.9 0,1 1,-3.8 0" />
+    </group>
+</vector>

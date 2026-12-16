@@ -1,0 +1,13 @@
+[Unit]
+Description=qwen-chat: private web front end for the local model (listens on loopback only)
+After=network.target
+
+[Service]
+# change the path to where this repository is checked out
+ExecStart=%h/qwen-chat/qwen-chat serve
+Restart=on-failure
+RestartSec=3
+UMask=0077
+
+[Install]
+WantedBy=default.target

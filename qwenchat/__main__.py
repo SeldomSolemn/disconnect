@@ -1,0 +1,73 @@
+"""Command line: serve | set-password | sessions | sign-out-all | config"""
+
+import argparse
+import getpass
+import json
+import sys
+import time
+
+from . import config
+from .auth import MIN_PASSWORD_LENGTH, Auth
+from .db import Store
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="qwen-chat", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("serve", help="run the web front end")
+    setpw = sub.add_parser("set-password", help="set or change the sign-in password")
+    setpw.add_argument("--stdin", action="store_true", help="read the password from standard input (one line)")
+    sub.add_parser("sessions", help="list the browsers that are signed in")
+    sub.add_parser("sign-out-all", help="sign every browser out")
+    sub.add_parser("config", help="print the settings in effect")
+    args = parser.parse_args(argv)
+    cfg = config.load()
+
+    if args.command == "serve":
+        from .app import serve
+        serve(cfg)
+        return 0
+
+    if args.command == "config":
+        print(json.dumps(cfg, indent=2))
+        print(f"config file: {config.config_path()}")
+        return 0
+
+    store = Store(cfg["data_dir"])
+    auth = Auth(store, cfg)
+
+    if args.command == "set-password":
+        if args.stdin:
+            password = sys.stdin.readline().rstrip("\n")
+        else:
+            password = getpass.getpass(f"New password (at least {MIN_PASSWORD_LENGTH} characters): ")
+            if getpass.getpass("Again: ") != password:
+                print("The two entries differ. Nothing changed.")
+                return 1
+        try:
+            auth.set_password(password)
+        except ValueError as exc:
+            print(exc)
+            return 1
+        store.delete_other_sessions(None)
+        print("Password set. Every browser has been signed out.")
+        return 0
+
+    if args.command == "sessions":
+        rows = store.list_sessions()
+        if not rows:
+            print("No browser is signed in.")
+        for row in rows:
+            seen = time.strftime("%Y-%m-%d %H:%M", time.localtime(row["last_seen"]))
+            print(f"{row['id']}  last seen {seen}  from {row['address'] or '?'}  {row['agent'][:70]}")
+        return 0
+
+    if args.command == "sign-out-all":
+        store.delete_other_sessions(None)
+        print("Every browser has been signed out.")
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
