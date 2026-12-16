@@ -97,6 +97,10 @@ final class Sheets {
         box.addView(line, gap(a, 4));
         TextView detail = Ui.text(a, "", 13.5f, R.color.muted);
         box.addView(detail, gap(a, 2));
+        LinearLayout progress = Ui.column(a);
+        box.addView(progress, gap(a, 10));
+        TextView failure = Ui.text(a, "", 14, R.color.danger);
+        box.addView(failure, gap(a, 10));
         LinearLayout memory = Ui.column(a);
         box.addView(memory, gap(a, 14));
         LinearLayout buttons = Ui.column(a);
@@ -118,14 +122,26 @@ final class Sheets {
             JSONObject job = st.optJSONObject("job");
             boolean working = job != null && job.optBoolean("running");
             String mode = Api.str(st, "mode");
+            JSONArray models = a.models();
+            String active = models == null ? null : Api.str(st, "model");
             String first = "Not running", second = "";
+            progress.removeAllViews();
+            progress.setVisibility(View.GONE);
             if ("ready".equals(state)) {
                 boolean asleep = st.optBoolean("sleeping");
-                first = (asleep ? "Asleep" : "Running") + (mode != null ? " in " + mode + " mode" : "");
+                String label = a.activeModel();
+                first = (asleep ? "Asleep" : "Running") + (label != null ? ": " + label : "") + (mode != null ? " in " + mode + " mode" : "");
                 long context = st.optLong("n_ctx", 0);
                 second = asleep ? "It was idle and has left the graphics memory. The next message loads it again, which takes a moment."
                         : (context > 0 ? Ui.count(context) + " tokens of context" : "")
                         + (st.has("busy") ? (context > 0 ? " · " : "") + (st.optBoolean("busy") ? "answering a request right now" : "idle") : "");
+            } else if ("starting".equals(state) && job != null && models != null) {
+                first = "Switching to " + job.optString("label") + "… " + Ui.seconds(job.optDouble("age", 0));
+                String phase = MainActivity.switchPhase(job);
+                second = Character.toUpperCase(phase.charAt(0)) + phase.substring(1)
+                        + ". A switch takes about half a minute to a minute, longer the first time after a reboot. Messages sent meanwhile wait for it.";
+                progress.addView(Ui.bar(a, MainActivity.switchShare(job)));
+                progress.setVisibility(View.VISIBLE);
             } else if ("starting".equals(state) && job != null) {
                 first = "Starting " + job.optString("mode") + " mode… " + Ui.seconds(job.optDouble("age", 0));
                 second = "Loading takes about half a minute, longer the first time after a reboot.";
@@ -137,6 +153,14 @@ final class Sheets {
             line.setText(first);
             detail.setText(second);
             detail.setVisibility(second.isEmpty() ? View.GONE : View.VISIBLE);
+            String error = job == null || working ? null : Api.str(job, "error");
+            if (error != null && !error.isEmpty() && job.optDouble("age", 0) < 600) {
+                String back = Api.str(job, "fell_back");
+                failure.setText(error + "." + (back != null ? " " + a.modelLabel(back) + " is running again." : ""));
+                failure.setVisibility(View.VISIBLE);
+            } else {
+                failure.setVisibility(View.GONE);
+            }
 
             memory.removeAllViews();
             JSONObject vram = st.optJSONObject("vram");
@@ -162,6 +186,25 @@ final class Sheets {
                 buttons.addView(Ui.text(a, "Starting and stopping the model from here is turned off.", 14, R.color.muted), gap(a, 8));
             } else {
                 JSONArray modes = st.optJSONArray("modes");
+                if (models != null) {
+                    buttons.addView(Ui.label(a, "Model"), gap(a, 4));
+                    modes = null;
+                    for (int i = 0; i < models.length(); i++) {
+                        JSONObject m = models.optJSONObject(i);
+                        if (m == null) continue;
+                        String id = m.optString("id"), label = m.optString("label", id);
+                        boolean running = id.equals(active) && ("ready".equals(state) || "loading".equals(state));
+                        if (running) modes = m.optJSONArray("modes");
+                        TextView button = Ui.button(a, "", Ui.PLAIN);
+                        String info = running ? "Running now" : ("ready".equals(state) ? "Stops the model that runs now first" : "");
+                        button.setText(twoLines(a, (running ? "✓ " : "ready".equals(state) || "loading".equals(state) ? "Switch to " : "Start ") + label, info));
+                        button.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+                        enable(button, !running && !working);
+                        button.setOnClickListener(v -> a.switchModel(id));
+                        buttons.addView(button, gap(a, 8));
+                    }
+                    if (modes != null && modes.length() > 0) buttons.addView(Ui.label(a, "Mode"), gap(a, 14));
+                }
                 for (int i = 0; modes != null && i < modes.length(); i++) {
                     String name = modes.optString(i);
                     if ("ready".equals(state) && name.equals(mode)) continue;

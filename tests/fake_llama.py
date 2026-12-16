@@ -22,6 +22,7 @@ GET /_requests returns the chat requests it has received.
 """
 
 import json
+import os
 import sys
 import threading
 import time
@@ -156,6 +157,7 @@ class Handler(BaseHTTPRequestHandler):
                 "default_generation_settings": {"n_ctx": State.n_ctx},
                 "chat_template_caps": {"reasoning_effort_levels": ["low", "medium", "high", "xhigh"]},
                 "is_sleeping": State.sleeping,
+                "model_path": os.environ.get("FAKE_MODEL_PATH", ""),
             })
         elif self.path == "/slots":
             wake(self.path)

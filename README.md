@@ -79,6 +79,7 @@ Defaults are in `qwenchat/config.py`. Override them in `~/.config/qwen-chat/conf
 | `data_dir` | `~/.local/share/qwen-chat` | chats, sessions, password hash (`chat.db`, mode 600) |
 | `model_control` | `true` | allow start / switch / stop of the model from the clients |
 | `launcher` | `~/.local/bin/qwen-stack` | optional script you provide that starts the model: run as `launcher --<mode>` and `launcher --stop` with `QWEN_STACK_NO_UI=1`. Without one, set `model_control` to `false` |
+| `models` | `{}` | several models to choose from, one running at a time on the upstream port: `{"id": {"label": "...", "launcher": "...", "modes": [...], "default_mode": "...", "match": "part of the model file's path"}}`. The clients then show a model picker. `GET /api/models` lists them and the running one; `POST /api/model/switch {"model": "id"}` stops what runs, starts that one, waits for it, and goes back to the model that ran before if it does not start. Replies sent during a switch wait for it, and a message sent with `"model": "id"` switches first. Empty: the one `launcher` |
 | `modes` | `short, everyday, desk, full` | the modes offered |
 | `max_tool_calls` | `300` | tool calls in one reply before it is stopped as going in circles |
 | `cookie_secure` | `true` | session cookie is `Secure` |

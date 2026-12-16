@@ -1,8 +1,16 @@
-"""State of the model server, and starting or stopping it through the launcher."""
+"""State of the model server, and starting, stopping or switching it through the launchers.
+
+One model server runs at a time, on the upstream port. With "models" in the config there are several
+models to choose from, each with its own launcher. A switch is one job at a time: it stops whatever
+runs on the port, waits until that server is gone, starts the chosen model and waits until it answers.
+If the chosen model does not come up, the one that ran before is started again. Two models never
+share the graphics memory.
+"""
 
 import http.client
 import os
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -10,6 +18,9 @@ from pathlib import Path
 
 MODE_BY_CONTEXT = {32768: "short", 73728: "everyday", 145408: "desk", 131072: "full"}
 OUTPUT_KEEP = 6000
+READY_LIMIT = 300  # seconds a started model may take to answer /health before the start counts as failed
+STOP_LIMIT = 45    # seconds the old server may take to leave the port
+GATE_LIMIT = READY_LIMIT * 2 + STOP_LIMIT * 2 + 60  # how long a reply waits for a switch (with a fallback)
 
 
 def read_vram():
@@ -28,12 +39,79 @@ def read_vram():
     return {"used": best[0] // 1048576, "total": best[1] // 1048576}
 
 
+def llama_servers(port=None):
+    """Process ids of the running llama-server processes; with a port, only those started for it."""
+    found = []
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            if (proc / "comm").read_text().strip() != "llama-server":
+                continue
+            args = [part.decode("utf-8", "replace") for part in (proc / "cmdline").read_bytes().split(b"\0")]
+        except OSError:
+            continue
+        if port is not None and not any(args[i] == "--port" and args[i + 1] == str(port) for i in range(len(args) - 1)):
+            continue
+        found.append(int(proc.name))
+    return sorted(found)
+
+
+def model_list(cfg):
+    """The models to choose from. Without "models" in the config: the one launcher and its modes."""
+    models = cfg.get("models") or {}
+    if not models:
+        return [{"id": "default", "label": "", "launcher": cfg["launcher"], "modes": list(cfg["modes"]),
+                 "default_mode": None, "match": ""}]
+    out = []
+    for key, spec in models.items():
+        spec = spec or {}
+        modes = [str(mode) for mode in spec.get("modes") or []]
+        default = spec.get("default_mode")
+        out.append({
+            "id": str(key),
+            "label": str(spec.get("label") or key),
+            "launcher": str(Path(spec.get("launcher") or cfg["launcher"]).expanduser()),
+            "modes": modes,
+            "default_mode": default if default in modes else (modes[0] if modes else None),
+            # a piece of the model file's path that tells this model apart (llama-server /props model_path)
+            "match": str(spec.get("match") or ""),
+        })
+    return out
+
+
 class Model:
     def __init__(self, cfg, upstream):
         self.cfg = cfg
         self.upstream = upstream
+        self.models = model_list(cfg)
+        self.by_id = {m["id"]: m for m in self.models}
         self.lock = threading.Lock()
-        self.job = None  # {"action", "mode", "started", "output", "running", "code"}
+        self.switching = threading.Lock()  # held by the worker for the whole of a start, stop or switch
+        self.job = None  # {"action", "model", "label", "mode", "phase", "started", "output", "running", "code", "error"}
+        self.last = None  # (model id, mode) this gateway last started
+
+    # ---- which model ----------------------------------------------------------------------
+    def _identify(self, props):
+        if len(self.models) == 1:
+            return self.models[0]["id"]
+        path = str(props.get("model_path") or "").lower()
+        if path:
+            for m in self.models:
+                if m["match"] and m["match"].lower() in path:
+                    return m["id"]
+            return None
+        return self.last[0] if self.last else None
+
+    def _all_modes(self):
+        modes = []
+        for m in self.models:
+            modes += [mode for mode in m["modes"] if mode not in modes]
+        return modes
+
+    def models_view(self):
+        return [{"id": m["id"], "label": m["label"], "modes": m["modes"], "default_mode": m["default_mode"]}
+                for m in self.models]
 
     # ---- status ----------------------------------------------------------------------------
     def status(self, slots=False):
@@ -43,7 +121,8 @@ class Model:
         waking a model that sleeps and without counting them as use. /slots does both, so a client
         that polls the status would otherwise keep the model from ever going to sleep.
         """
-        out = {"state": "down", "control": bool(self.cfg["model_control"]), "modes": list(self.cfg["modes"])}
+        out = {"state": "down", "control": bool(self.cfg["model_control"]), "modes": self._all_modes(),
+               "models": self.models_view(), "model": None}
         try:
             code, _ = self.upstream.get_json("/health", timeout=1.5)
             out["state"] = "ready" if code == 200 else "loading"
@@ -51,11 +130,18 @@ class Model:
             self.upstream.forget_props()
         if out["state"] == "ready":
             props = self.upstream.props() or {}
+            active = self._identify(props)
+            out["model"] = active
+            if active:
+                out["model_label"] = self.by_id[active]["label"]
             settings = props.get("default_generation_settings") or {}
             n_ctx = settings.get("n_ctx")
             if n_ctx:
                 out["n_ctx"] = n_ctx
-                out["mode"] = MODE_BY_CONTEXT.get(n_ctx)
+                mode = MODE_BY_CONTEXT.get(n_ctx)
+                if active and mode not in self.by_id[active]["modes"]:
+                    mode = None  # a model without modes that happens to have a mode's context size
+                out["mode"] = mode
             caps = props.get("chat_template_caps") or {}
             levels = caps.get("reasoning_effort_levels")
             if isinstance(levels, list):
@@ -73,16 +159,22 @@ class Model:
         vram = read_vram()
         if vram:
             out["vram"] = vram
+        out["servers"] = len(llama_servers(self.upstream.port))
         with self.lock:
             if self.job:
                 job = dict(self.job)
                 job["age"] = round(time.time() - job["started"])
                 out["job"] = job
-                if job["running"] and job["action"] == "start" and out["state"] != "ready":
-                    out["state"] = "starting"
+                if job["running"] and job["action"] in ("start", "switch"):
+                    out["state"] = "starting"  # the old model may still answer while it is being stopped
+                    out["switching"] = True
         return out
 
-    # ---- start / stop ----------------------------------------------------------------------
+    def is_switching(self):
+        with self.lock:
+            return bool(self.job and self.job["running"])
+
+    # ---- start / stop / switch -------------------------------------------------------------
     def _env(self):
         env = dict(os.environ)
         env["QWEN_STACK_NO_UI"] = "1"
@@ -93,57 +185,225 @@ class Model:
             env["PATH"] = home_bin + ":" + env.get("PATH", "/usr/local/bin:/usr/bin:/bin")
         return env
 
-    def _check(self):
+    def _check(self, launchers):
         if not self.cfg["model_control"]:
             raise PermissionError("Starting and stopping the model from here is turned off.")
-        if not os.access(self.cfg["launcher"], os.X_OK):
-            raise FileNotFoundError("The launcher was not found.")
+        for launcher in launchers:
+            if not os.access(launcher, os.X_OK):
+                raise FileNotFoundError("The launcher was not found.")
         if self.job and self.job["running"]:
-            raise RuntimeError("The model is already being started or stopped.")
+            raise RuntimeError("The model is already being started, stopped or switched.")
 
-    def start(self, mode, replace=False):
-        if mode not in self.cfg["modes"]:
+    def resolve(self, model=None, mode=None):
+        """(model id, mode) for a request that names a model, a mode or both."""
+        if model is None:
+            if mode is None:
+                raise ValueError("Name a model or a mode.")
+            match = next((m for m in self.models if mode in m["modes"]), None)
+            if match is None:
+                raise ValueError("Unknown mode.")
+            return match["id"], mode
+        if model not in self.by_id:
+            raise ValueError("Unknown model.")
+        spec = self.by_id[model]
+        if mode is None:
+            return model, spec["default_mode"]
+        if mode not in spec["modes"]:
             raise ValueError("Unknown mode.")
+        return model, mode
+
+    def start(self, mode=None, replace=False, model=None):
+        """Starts a model, stopping whatever runs on the port first. False when it already runs as asked.
+
+        `replace` is still accepted from older clients; a running server is always stopped first.
+        """
+        target, mode = self.resolve(model, mode)
         with self.lock:
-            self._check()
-            self.job = {"action": "start", "mode": mode, "started": time.time(), "output": "", "running": True,
-                        "code": None}
+            self._check([m["launcher"] for m in self.models])
+        st = self.status()
+        if st.get("switching"):
+            raise RuntimeError("The model is already being started, stopped or switched.")
+        if st["state"] == "ready" and st.get("model") == target and (mode is None or st.get("mode") == mode):
+            return False
+        occupied = st["state"] != "down" or bool(llama_servers(self.upstream.port))
+        previous = (st["model"], st.get("mode") or self.by_id[st["model"]]["default_mode"]) \
+            if occupied and st.get("model") else None
+        spec = self.by_id[target]
+        with self.lock:
+            self._check([m["launcher"] for m in self.models])
+            self.job = {"action": "switch" if occupied else "start", "model": target, "label": spec["label"],
+                        "mode": mode or spec["label"] or None, "phase": "stopping" if occupied else "starting",
+                        "from": previous[0] if previous else None, "started": time.time(), "output": "",
+                        "running": True, "code": None, "error": None}
             job = self.job
-        threading.Thread(target=self._run_start, args=(job, mode, replace), name="model-start", daemon=True).start()
+        threading.Thread(target=self._run_switch, args=(job, target, mode, previous, occupied),
+                         name="model-switch", daemon=True).start()
+        return True
 
     def stop(self):
         with self.lock:
-            self._check()
-            self.job = {"action": "stop", "mode": None, "started": time.time(), "output": "", "running": True,
-                        "code": None}
+            self._check([m["launcher"] for m in self.models])
+            self.job = {"action": "stop", "model": None, "label": None, "mode": None, "phase": "stopping",
+                        "from": None, "started": time.time(), "output": "", "running": True, "code": None,
+                        "error": None}
             job = self.job
         threading.Thread(target=self._run_stop, args=(job,), name="model-stop", daemon=True).start()
 
     def _run_stop(self, job):
-        code = self._run(job, [self.cfg["launcher"], "--stop"], scope=False)
-        self._finish(job, code)
+        with self.switching:
+            code = 0
+            try:
+                error = self._stop_all(job)
+                if error:
+                    job["error"], code = error, 1
+            except Exception as exc:  # noqa: BLE001 - the job must always end
+                job["error"], code = f"{type(exc).__name__}: {exc}", 1
+            self._finish(job, code)
 
-    def _run_start(self, job, mode, replace):
-        if replace:
-            code = self._run(job, [self.cfg["launcher"], "--stop"], scope=False)
-            if code != 0:
-                self._finish(job, code)
-                return
-        code = self._run(job, [self.cfg["launcher"], f"--{mode}"], scope=True)
-        self._finish(job, code)
+    def _run_switch(self, job, target, mode, previous, occupied):
+        with self.switching:
+            code = 0
+            try:
+                error = self._stop_all(job) if occupied else None
+                if error:
+                    job["error"], code = error, 1  # the old server would not go: nothing new is started
+                else:
+                    self._phase(job, "starting")
+                    error = self._start_one(job, target, mode)
+                    if error:
+                        code = 1
+                        job["error"] = f"{self.by_id[target]['label'] or 'The model'} did not start: {error}"
+                        self._append(job, f"\n{job['error']}\n")
+                        self._stop_all(job)  # whatever is left of the failed start
+                        if previous and previous != (target, mode):
+                            self._phase(job, "restoring")
+                            self._append(job, f"\ngoing back to {self.by_id[previous[0]]['label']}\n")
+                            again = self._start_one(job, *previous)
+                            if again:
+                                job["error"] += f"; going back to {self.by_id[previous[0]]['label']} failed too: {again}"
+                            else:
+                                job["fell_back"] = previous[0]
+            except Exception as exc:  # noqa: BLE001 - the job must always end
+                job["error"], code = f"{type(exc).__name__}: {exc}", 1
+            self._finish(job, code)
+
+    def _start_one(self, job, model, mode):
+        """Runs a model's launcher and waits until that model answers. None, or what went wrong."""
+        spec = self.by_id[model]
+        command = [spec["launcher"]] + ([f"--{mode}"] if mode else [])
+        code = self._run(job, command, scope=True)
+        if code != 0:
+            return f"the launcher ended with code {code}"
+        deadline = time.time() + READY_LIMIT
+        while time.time() < deadline:
+            try:
+                status, _ = self.upstream.get_json("/health", timeout=1.5)
+            except (OSError, http.client.HTTPException):
+                status = None
+            if status == 200:
+                self.upstream.forget_props()
+                found = self._identify(self.upstream.props(max_age=0) or {})
+                if len(self.models) > 1 and found != model:
+                    return "a different model answered on the port"
+                self.last = (model, mode)
+                return None
+            if status is None and not llama_servers(self.upstream.port) and not self._port_open():
+                return "the model server is not running"
+            time.sleep(1)
+        return f"it did not answer within {READY_LIMIT} seconds"
+
+    def _port_open(self):
+        try:
+            socket.create_connection((self.upstream.host, self.upstream.port), timeout=0.5).close()
+            return True
+        except OSError:
+            return False
+
+    def _stop_all(self, job):
+        """Stops whatever model server runs on the port, through every launcher. None, or what went wrong."""
+        self._phase(job, "stopping")
+        launchers = []
+        for m in self.models:
+            if m["launcher"] not in launchers:
+                launchers.append(m["launcher"])
+        for launcher in launchers:
+            self._run(job, [launcher, "--stop"], scope=False)
+        deadline = time.time() + STOP_LIMIT
+        while llama_servers(self.upstream.port) or self._port_open():
+            if time.time() > deadline:
+                return f"a model server is still running on port {self.upstream.port}"
+            time.sleep(0.5)
+        self.upstream.forget_props()
+        # the graphics memory is handed back a moment after the process ends; a launcher that measures
+        # the free memory to choose its layout must not see the old model's share
+        before, settle = None, time.time() + 10
+        while time.time() < settle:
+            vram = read_vram()
+            used = vram["used"] if vram else None
+            if used is None or used == before:
+                break
+            before = used
+            time.sleep(0.7)
+        return None
+
+    def _phase(self, job, phase):
+        with self.lock:
+            job["phase"] = phase
 
     def _finish(self, job, code):
         self.upstream.forget_props()
         with self.lock:
             job["code"] = code
             job["running"] = False
+            job["phase"] = "done" if code == 0 else "failed"
 
+    # ---- replies wait for a switch ---------------------------------------------------------
+    def gate(self, want=None, cancel=None, on_wait=None, limit=GATE_LIMIT):
+        """Called by a reply before it asks the model anything. None, or the error the reply ends with.
+
+        A reply that comes in during a switch waits for it. `want`: the model the reply asked for;
+        when another one runs, the switch is started here.
+        """
+        if want is not None:
+            if want not in self.by_id:
+                return "There is no such model."
+            st = self.status()
+            if not st.get("switching") and (st["state"] != "ready" or st.get("model") != want):
+                try:
+                    self.start(model=want)
+                except RuntimeError:
+                    pass  # a switch is under way: wait for it below
+                except (PermissionError, FileNotFoundError, ValueError) as exc:
+                    return str(exc)
+        deadline, waited = time.time() + limit, False
+        while self.is_switching():
+            if not waited:
+                waited = True
+                if on_wait:
+                    on_wait()
+            if cancel is not None and cancel.is_set():
+                return None
+            if time.time() > deadline:
+                return "The model is still being switched. Try again in a moment."
+            time.sleep(0.5)
+        with self.lock:
+            job = dict(self.job) if self.job else {}
+        if want is not None:
+            st = self.status()
+            if st.get("model") != want:
+                return job.get("error") or f"{self.by_id[want]['label']} is not running."
+        elif waited and job.get("error") and not job.get("fell_back") and job.get("action") != "stop":
+            return job["error"]
+        return None
+
+    # ---- running a launcher ----------------------------------------------------------------
     def _run(self, job, command, scope):
         # The launcher leaves llama-server running in the background. A systemd scope keeps that
         # server out of this service's process group, so restarting the gateway does not stop the model.
         if scope and shutil.which("systemd-run") and os.environ.get("XDG_RUNTIME_DIR"):
             unit = f"qwen-llama-{int(time.time())}"
             command = ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={unit}", "--", *command]
+        self._append(job, "$ " + " ".join(Path(command[0]).name if i == 0 else part for i, part in enumerate(command)) + "\n")
         try:
             proc = subprocess.Popen(
                 command,

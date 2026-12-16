@@ -1078,6 +1078,8 @@ public final class MainActivity extends Activity implements MessageView.Host {
         } else if (l.content.length() == 0 && l.reasoning.length() == 0) {
             if ("waking".equals(l.phase)) {
                 text = "Waking the model…";
+            } else if ("switching".equals(l.phase)) {
+                text = "Waiting for the model switch to finish…";
             } else if ("prompt".equals(l.phase) && l.total > 0) {
                 text = "Reading the conversation…" + (l.total > 2000 ? " " + Math.round(100.0 * l.done / Math.max(1, l.total)) + "%" : "");
             } else if (status != null && !"ready".equals(state())) {
@@ -1769,6 +1771,54 @@ public final class MainActivity extends Activity implements MessageView.Host {
         return status == null ? "" : status.optString("state");
     }
 
+    /** The models the server offers to choose from, or null when there is only one. */
+    JSONArray models() {
+        JSONArray list = status == null ? null : status.optJSONArray("models");
+        return list != null && list.length() > 1 ? list : null;
+    }
+
+    String modelLabel(String id) {
+        JSONArray list = models();
+        for (int i = 0; list != null && i < list.length(); i++) {
+            JSONObject m = list.optJSONObject(i);
+            if (m != null && m.optString("id").equals(id)) return m.optString("label", id);
+        }
+        return id;
+    }
+
+    /** The running model's name, when there are models to choose from. */
+    String activeModel() {
+        return models() == null ? null : Api.str(status, "model_label");
+    }
+
+    /** What a switch is doing right now, for the line under the notice and the model sheet. */
+    static String switchPhase(JSONObject job) {
+        switch (job.optString("phase")) {
+            case "stopping": return "stopping the model that runs now";
+            case "restoring": return "it did not start, going back to the model that ran before";
+            default: return "loading it into graphics memory";
+        }
+    }
+
+    /** About how far a switch has got: it takes 30 to 60 seconds, so this is an estimate that never reaches the end. */
+    static float switchShare(JSONObject job) {
+        double age = job.optDouble("age", 0);
+        if ("stopping".equals(job.optString("phase"))) return (float) Math.min(0.12, age / 60.0);
+        return (float) Math.min(0.95, age / 55.0);
+    }
+
+    /** A start or switch that failed in the last few minutes and has not been waved away. */
+    JSONObject failedSwitch() {
+        JSONObject job = status == null ? null : status.optJSONObject("job");
+        if (job == null || job.optBoolean("running") || "stop".equals(job.optString("action"))) return null;
+        String error = Api.str(job, "error");
+        if (error == null || error.isEmpty() || job.optDouble("age", 0) > 300) return null;
+        if (job.optDouble("started", 0) == dismissedSwitch) return null;
+        return job;
+    }
+
+    private double dismissedSwitch;
+
     /** The model server is up but has unloaded the model after being idle; the next message loads it again. */
     boolean asleep() {
         return status != null && "ready".equals(state()) && status.optBoolean("sleeping");
@@ -1824,10 +1874,16 @@ public final class MainActivity extends Activity implements MessageView.Host {
         if ("ready".equals(state)) {
             String mode = Api.str(status, "mode");
             long context = status.optLong("n_ctx", 0);
+            String label = activeModel();
             String name = mode != null ? mode : context > 0 ? Ui.shortCount(context) : "on";
+            if (label != null) name = mode != null ? label + " · " + mode : label;
             return asleep() ? name + " · asleep" : name;
         }
-        if ("starting".equals(state)) return "starting";
+        if ("starting".equals(state)) {
+            JSONObject job = status.optJSONObject("job");
+            String label = job == null || models() == null ? null : Api.str(job, "label");
+            return label != null ? "→ " + label : "starting";
+        }
         if ("loading".equals(state)) return "loading";
         return status == null ? "…" : "off";
     }
@@ -1849,7 +1905,8 @@ public final class MainActivity extends Activity implements MessageView.Host {
         } else if ("ready".equals(state)) {
             String mode = Api.str(status, "mode");
             long context = status.optLong("n_ctx", 0);
-            emptySub.setText("The model is " + (asleep() ? "asleep" : "running") + (mode != null ? " in " + mode + " mode" : "")
+            String label = activeModel();
+            emptySub.setText((label != null ? label + " is " : "The model is ") + (asleep() ? "asleep" : "running") + (mode != null ? " in " + mode + " mode" : "")
                     + (context > 0 ? " with " + Ui.count(context) + " tokens of context" : "") + "."
                     + (asleep() ? " Your message wakes it, which takes a moment." : ""));
         } else if ("down".equals(state)) {
@@ -1885,13 +1942,28 @@ public final class MainActivity extends Activity implements MessageView.Host {
                 buttons.addView(noticeButton("What went wrong?", () -> Sheets.model(this)));
             }
         } else if ("starting".equals(state) && job != null) {
-            text = "Starting the model (" + job.optString("mode") + ")… " + Ui.seconds(job.optDouble("age", 0));
+            String label = models() == null ? null : Api.str(job, "label");
+            text = label != null
+                    ? "Switching to " + label + ": " + switchPhase(job) + "… " + Ui.seconds(job.optDouble("age", 0))
+                    : "Starting the model (" + job.optString("mode") + ")… " + Ui.seconds(job.optDouble("age", 0));
         } else if ("loading".equals(state)) {
             text = "The model is loading…";
+        } else if ("ready".equals(state) && failedSwitch() != null) {
+            JSONObject failed = failedSwitch();
+            String back = Api.str(failed, "fell_back");
+            text = failed.optString("error") + "." + (back != null ? " " + modelLabel(back) + " is running again." : "");
+            buttons.addView(noticeButton("What went wrong?", () -> Sheets.model(this)));
+            buttons.addView(noticeButton("OK", () -> {
+                dismissedSwitch = failed.optDouble("started", 0);
+                renderNotice();
+            }));
         }
         notice.setVisibility(text == null ? View.GONE : View.VISIBLE);
         if (text == null) return;
         notice.addView(Ui.text(this, text, 14.5f, R.color.text));
+        if ("starting".equals(state) && job != null) {
+            notice.addView(Ui.bar(this, switchShare(job)), Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), 0, dp(8), 0, 0));
+        }
         if (buttons.getChildCount() > 0) notice.addView(buttons, Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), 0, dp(8), 0, 0));
     }
 
@@ -1913,6 +1985,21 @@ public final class MainActivity extends Activity implements MessageView.Host {
         }, null);
         if (running) {
             confirm("Switch the model to " + mode + " mode? This stops the running model first, including anything it is answering right now on this phone or at the desk.", "Switch", go);
+        } else {
+            go.run();
+        }
+    }
+
+    /** Switches to another model: the running one is stopped first, the server goes back to it if the new one fails. */
+    void switchModel(String id) {
+        boolean running = "ready".equals(state()) || "loading".equals(state());
+        String label = modelLabel(id);
+        Runnable go = () -> call("POST", "/api/model/switch", Api.json("model", id), result -> {
+            setStatus(result);
+            pollSoon();
+        }, null);
+        if (running) {
+            confirm("Switch to " + label + "? The model that runs now is stopped first, including anything it is answering right now on this phone or at the desk. Loading takes about half a minute to a minute.", "Switch", go);
         } else {
             go.run();
         }

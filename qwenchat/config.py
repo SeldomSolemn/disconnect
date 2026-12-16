@@ -21,6 +21,10 @@ DEFAULTS = {
     "model_control": True,
     "launcher": str(Path.home() / ".local/bin/qwen-stack"),
     "modes": ["short", "everyday", "desk", "full"],
+    # several models to choose from, one running at a time on the upstream port (model.py); empty: the one
+    # launcher above. id -> {"label": "...", "launcher": "path", "modes": [...], "default_mode": "...",
+    # "match": "a piece of the model file's path that tells this model apart"}
+    "models": {},
     # cookies are marked Secure; only turn this off for tests over plain http
     "cookie_secure": True,
     # take the client address from X-Forwarded-For, but only when the peer is loopback (the proxy)
@@ -53,7 +57,7 @@ _INT_KEYS = {"max_tool_calls", "listen_port", "session_days", "max_output_tokens
              "code_disk_mb"}
 _BOOL_KEYS = {"model_control", "cookie_secure", "trust_forwarded_for", "web_search", "code"}
 _LIST_KEYS = {"modes"}
-_JSON_KEYS = {"mcp_servers"}
+_JSON_KEYS = {"mcp_servers", "models"}
 
 
 def config_path():

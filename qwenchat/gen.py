@@ -266,8 +266,9 @@ def _cut(text, limit):
 
 
 class Generation:
-    def __init__(self, manager, chat, message_id, local=False):
+    def __init__(self, manager, chat, message_id, local=False, model=None):
         self.manager = manager
+        self.want_model = model  # the model this reply asked for, or None for the one that runs
         self.local = local  # asked for from the terminal client: it can carry out calls on the user's own files
         self.chat_id = chat["id"]
         self.chat = chat
@@ -960,7 +961,18 @@ class Generation:
         return stats, [calls[index] for index in sorted(calls)]
 
     def _wake(self):
-        """A model that went to sleep is loaded again before anything is measured or asked of it."""
+        """A model that went to sleep is loaded again before anything is measured or asked of it.
+
+        Before that: while the model is being switched, the reply waits for the switch (model.py), and a
+        reply that asked for a model that is not running has the switch made first.
+        """
+        gate = getattr(self.manager, "model_gate", None)
+        if gate is not None:
+            error = gate(self.want_model, self.cancel, lambda: self._set_phase("switching"))
+            if self.cancel.is_set():
+                raise Stopped()
+            if error:
+                raise UpstreamError(error, "switching")
         upstream = self.manager.upstream
         if not upstream.sleeping():
             return
@@ -1007,6 +1019,7 @@ class Generations:
         self.active = {}
         self.compacting = {}  # chat id -> the worker writing notes because the user asked for them
         self.compact_errors = {}  # chat id -> why the last such request did not work
+        self.model_gate = None  # Model.gate, set by the app: replies wait for a switch of the model
 
     def auto_compact(self):
         return bool(self.store.get_setting("compact", True))
@@ -1039,7 +1052,7 @@ class Generations:
         with self.lock:
             return self.active.get(chat_id)
 
-    def start(self, chat, allow_search=False, local=False):
+    def start(self, chat, allow_search=False, local=False, model=None):
         """allow_search: the searches of this one reply need no asking (only in a chat set to "ask")."""
         if allow_search and chat.get("web_search") == "ask":
             chat = dict(chat, web_search="auto", tools=dict(chat.get("tools") or {}, web="allow"))
@@ -1048,7 +1061,7 @@ class Generations:
                 return None
             self.compact_errors.pop(chat["id"], None)
             message_id = self.store.add_message(chat["id"], "assistant", "", status="generating")
-            gen = Generation(self, chat, message_id, local)
+            gen = Generation(self, chat, message_id, local, model)
             self.active[chat["id"]] = gen
         threading.Thread(target=gen.run, name=f"gen-{chat['id']}", daemon=True).start()
         return gen

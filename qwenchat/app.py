@@ -61,6 +61,7 @@ class App:
         self.tools = Tools(cfg, self.search)
         self.gens = Generations(self.store, self.upstream, cfg, self.tools)
         self.model = Model(cfg, self.upstream)
+        self.gens.model_gate = self.model.gate
 
     def close(self):
         self.gens.stop_all()
@@ -544,6 +545,9 @@ class Handler(BaseHTTPRequestHandler):
         chat = self._chat(chat_id)
         body = self._body()
         store, gens = self.app.store, self.app.gens
+        want_model = body.get("model")  # a model that is not running is switched to before the reply
+        if want_model is not None and want_model not in self.app.model.by_id:
+            raise HttpError(400, "There is no such model.")
         when = body.get("when")
         if when not in (None, "queue", "steer"):
             raise HttpError(400, "Bad request.")
@@ -591,7 +595,8 @@ class Handler(BaseHTTPRequestHandler):
                 store.update_chat(chat_id, title=first_line[:60] + ("…" if len(first_line) > 60 else ""))
                 chat = store.get_chat(chat_id)
 
-        if not gens.start(chat, allow_search=body.get("search") == "allow", local=body.get("local_files") is True):
+        if not gens.start(chat, allow_search=body.get("search") == "allow", local=body.get("local_files") is True,
+                          model=want_model):
             raise HttpError(409, "A reply is still being written in this chat.")
         self._json(200, self._chat_view(store.get_chat(chat_id)))
 
@@ -751,10 +756,28 @@ class Handler(BaseHTTPRequestHandler):
         out["replies"] = self.app.gens.busy()
         self._json(200, out)
 
+    @route("GET", "/api/models")
+    def models(self):
+        """The models to choose from, the one that runs, and the switch under way, if any."""
+        st = self.app.model.status()
+        self._json(200, {key: st.get(key) for key in
+                         ("models", "model", "model_label", "mode", "state", "switching", "job", "servers", "vram",
+                          "control")})
+
     @route("POST", "/api/model/start")
     def model_start(self):
+        """{"mode": "everyday"} (older clients), {"model": "id"} or both. Whatever runs is stopped first."""
         body = self._body()
-        self._model_action(lambda: self.app.model.start(body.get("mode"), replace=bool(body.get("replace"))))
+        self._model_action(lambda: self.app.model.start(body.get("mode"), replace=bool(body.get("replace")),
+                                                        model=body.get("model")))
+
+    @route("POST", "/api/model/switch")
+    def model_switch(self):
+        """{"model": "id"} and optionally "mode": stop what runs, start that, go back to it if that fails."""
+        body = self._body()
+        if not isinstance(body.get("model"), str):
+            raise HttpError(400, "Name a model.")
+        self._model_action(lambda: self.app.model.start(body.get("mode"), model=body["model"]))
 
     @route("POST", "/api/model/stop")
     def model_stop(self):

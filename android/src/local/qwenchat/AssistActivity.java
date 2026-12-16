@@ -879,7 +879,7 @@ public final class AssistActivity extends Activity implements MessageView.Host {
         if (l.running == null && l.asking == null && l.content.length() == 0) {
             if ("compacting".equals(l.phase)) text = "Making room…";
             else if (l.searches.length() > 0 && !"thinking".equals(l.phase)) text = "Reading the results…";
-            else if (l.reasoning.length() == 0) text = "waking".equals(l.phase) ? "Waking the model…" : "prompt".equals(l.phase) ? "Reading…" : "Starting…";
+            else if (l.reasoning.length() == 0) text = "waking".equals(l.phase) ? "Waking the model…" : "switching".equals(l.phase) ? "Switching the model…" : "prompt".equals(l.phase) ? "Reading…" : "Starting…";
         }
         l.view.liveLabels(think, text);
         toEnd();

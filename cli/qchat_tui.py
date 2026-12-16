@@ -31,7 +31,7 @@ HELP = """**Commands**
 - `/expand` open or fold everything: thinking, tool calls, long messages (also Ctrl-O)
 - `/redo` write the last reply again · `/stop` stop a reply
 - `/context` what fills the context · `/compact` turn the older part into notes now
-- `/model [MODE|off]` the model: state, start in a mode, stop
+- `/model [NAME|MODE|off]` the model: state, switch to another model, start in a mode, stop
 - `/quit` leave
 
 **Keys** Enter sends · Alt-Enter new line · PgUp/PgDn scroll · Up/Down earlier messages ·
@@ -541,7 +541,7 @@ class Tui:
             r.text_n += 1
             self.doing("Writing", 1)
         elif kind == "phase":
-            words = {"waking": "Waking the model", "prompt": "Reading the conversation", "compacting": "Making notes of the older part"}.get(event.get("v"))
+            words = {"waking": "Waking the model", "switching": "Waiting for the model switch", "prompt": "Reading the conversation", "compacting": "Making notes of the older part"}.get(event.get("v"))
             if words:
                 self.doing(words)
         elif kind == "p":
@@ -763,24 +763,50 @@ class Tui:
             self.bg(call, "POST", f"/api/chats/{chat}/compact")
             self.note("Writing notes on the older part of the chat…")
         elif name == "model":
+            def find_model(st, word):
+                models = st.get("models") or []
+                for m in models:
+                    if word in (m.get("id", "").lower(), m.get("label", "").lower(), m.get("label", "").lower().replace(" ", "")):
+                        return m
+                hits = [m for m in models if m.get("label", "").lower().startswith(word) or m.get("id", "").lower().startswith(word)]
+                return hits[0] if len(hits) == 1 else None
+
             def run():
                 if arg:
-                    if arg in ("off", "stop"):
+                    word = arg.lower()
+                    st = call("GET", "/api/status")
+                    chosen = find_model(st, word) if len(st.get("models") or []) > 1 and word not in (st.get("modes") or []) else None
+                    if word in ("off", "stop"):
                         call("POST", "/api/model/stop")
+                    elif chosen is not None:
+                        call("POST", "/api/model/switch", {"model": chosen["id"]})
+                        self.inbox.put(("note", f"Switching to **{chosen.get('label')}**. Loading takes about half a minute to a minute."))
                     else:
                         call("POST", "/api/model/start", {"mode": arg, "replace": True})
                     self.inbox.put(("note", "…"))
+                    began = time.monotonic()
                     while True:
                         time.sleep(1)
                         job = call("GET", "/api/status").get("job") or {}
-                        self.inbox.put(("job", "```\n" + (job.get("output") or "…").strip()[-1500:] + "\n```"))
+                        phase = {"stopping": "stopping the old model", "starting": "loading", "restoring": "going back to the model that ran before"}.get(job.get("phase"), "")
+                        self.inbox.put(("job", (f"*{phase}… {int(time.monotonic() - began)} s*\n\n" if job.get("running") and phase else "")
+                                        + "```\n" + (job.get("output") or "…").strip()[-1500:] + "\n```"))
                         if not job.get("running"):
                             break
+                    if job.get("error"):
+                        self.inbox.put(("note", f"**{job['error']}**" + (" (the model that ran before is back)" if job.get("fell_back") else "")))
                 st = call("GET", "/api/status?busy=1")
                 self.inbox.put(("status", st))
                 vram = st.get("vram") or {}
+                models = st.get("models") or []
+                listing = ""
+                if len(models) > 1:
+                    listing = "\n\nModels: " + ", ".join(
+                        (f"**{m.get('label')}**" if m.get("id") == st.get("model") else m.get("label", "")) + f" (`{m.get('id')}`)"
+                        for m in models) + " · `/model NAME`"
                 self.inbox.put(("note", f"Model: **{self.model_text(st)}**"
                                 + (f" · graphics memory {vram['used']:,} of {vram['total']:,} MiB" if vram else "")
+                                + listing
                                 + ("\n\nModes: " + ", ".join(st.get("modes") or []) + " · `/model MODE`, `/model off`" if st.get("control") else "")))
             self.bg(run)
         elif name == "delete":
@@ -978,8 +1004,13 @@ class Tui:
     @staticmethod
     def model_text(st):
         state = st.get("state")
+        label = st.get("model_label") if len(st.get("models") or []) > 1 else None
         if state == "ready":
-            return f"{st.get('mode') or 'running'}{' · asleep' if st.get('sleeping') else ''}"
+            what = " · ".join(part for part in (label, st.get("mode")) if part) or "running"
+            return f"{what}{' · asleep' if st.get('sleeping') else ''}"
+        if state == "starting":
+            job = st.get("job") or {}
+            return f"switching to {job.get('label')}" if job.get("label") else "starting"
         return {"loading": "loading", "unreachable": "server not reachable"}.get(state, "model off")
 
     def key(self, ch):

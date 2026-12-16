@@ -1670,5 +1670,151 @@ class ModelDownTest(unittest.TestCase):
                 gateway.wait(10)
 
 
+LAUNCHER = """#!/usr/bin/env python3
+# stand-in for a model launcher: starts or stops tests/fake_llama.py on QWEN_STACK_PORT
+import os, signal, socket, subprocess, sys, time
+port = int(os.environ["QWEN_STACK_PORT"])
+pidfile = {pidfile!r}
+def busy():
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+        return True
+    except OSError:
+        return False
+if sys.argv[1:] == ["--stop"]:
+    try:
+        os.kill(int(open(pidfile).read()), signal.SIGTERM)
+        os.remove(pidfile)
+        print("stopped")
+    except (OSError, ValueError):
+        print("nothing running")
+    sys.exit(0)
+if {broken!r}:
+    print("this model is broken on purpose")
+    sys.exit(3)
+if busy():
+    print("port busy")
+    sys.exit(1)
+proc = subprocess.Popen([sys.executable, {fake!r}, str(port), "4096"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        env=dict(os.environ, FAKE_MODEL_PATH={path!r}), start_new_session=True)
+open(pidfile, "w").write(str(proc.pid))
+for _ in range(100):
+    if busy():
+        print("ready", sys.argv[1:])
+        sys.exit(0)
+    time.sleep(0.1)
+sys.exit(1)
+"""
+
+
+class ModelSwitchTest(unittest.TestCase):
+    """Several models, one at a time on the port: listing, switching, falling back, and replies that wait."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        base = Path(cls.tmp.name)
+        cls.fake_port, cls.port = free_port(), free_port()
+        models = {}
+        for name, path, broken, modes in (("a", "/models/alpha.gguf", False, ["short", "everyday"]),
+                                          ("b", "/models/beta.gguf", False, []),
+                                          ("broken", "/models/gamma.gguf", True, [])):
+            launcher = base / f"launch-{name}"
+            launcher.write_text(LAUNCHER.format(pidfile=str(base / "server.pid"), broken=broken,
+                                                fake=str(ROOT / "tests/fake_llama.py"), path=path))
+            launcher.chmod(0o755)
+            models[name] = {"label": name.upper(), "launcher": str(launcher), "modes": modes,
+                            "match": path.split("/")[-1].split(".")[0]}
+        models["a"]["default_mode"] = "everyday"
+        env = dict(os.environ, QWEN_CHAT_CONFIG=str(base / "none.json"), QWEN_CHAT_DATA_DIR=str(base / "data"),
+                   QWEN_CHAT_LISTEN_PORT=str(cls.port), QWEN_CHAT_UPSTREAM=f"http://127.0.0.1:{cls.fake_port}",
+                   QWEN_CHAT_COOKIE_SECURE="0", QWEN_CHAT_MODEL_CONTROL="1", QWEN_CHAT_MODELS=json.dumps(models))
+        env.pop("XDG_RUNTIME_DIR", None)  # no systemd scopes for the stand-in servers
+        subprocess.run([sys.executable, "-m", "qwenchat", "set-password", "--stdin"], input=PASSWORD + "\n",
+                       text=True, cwd=ROOT, env=env, check=True, capture_output=True)
+        cls.gateway = subprocess.Popen([sys.executable, "-m", "qwenchat", "serve"], cwd=ROOT, env=env,
+                                       stderr=subprocess.DEVNULL)
+        wait_port(cls.port)
+        cls.c = Client(cls.port)
+        assert cls.c.login()[0].status == 200
+
+    @classmethod
+    def tearDownClass(cls):
+        subprocess.run([str(Path(cls.tmp.name) / "launch-a"), "--stop"],
+                       env=dict(os.environ, QWEN_STACK_PORT=str(cls.fake_port)), capture_output=True)
+        cls.gateway.terminate()
+        cls.gateway.wait(10)
+        cls.tmp.cleanup()
+
+    def settle(self):
+        for _ in range(200):
+            _, st = self.c.request("GET", "/api/models")
+            if not st.get("switching") and not (st.get("job") or {}).get("running"):
+                return st
+            time.sleep(0.1)
+        self.fail(f"the switch did not end: {st}")
+
+    def switch(self, model, **extra):
+        resp, st = self.c.request("POST", "/api/model/switch", {"model": model, **extra})
+        self.assertEqual(resp.status, 200, st)
+        return self.settle()
+
+    def test_1_list_switch_and_fall_back(self):
+        c = self.c
+        self.assertEqual(Client(self.port).request("GET", "/api/models")[0].status, 401)
+        self.assertEqual(Client(self.port).request("POST", "/api/model/switch", {"model": "a"})[0].status, 401)
+        _, st = c.request("GET", "/api/models")
+        self.assertEqual([m["id"] for m in st["models"]], ["a", "b", "broken"])
+        self.assertEqual(st["state"], "down")
+        self.assertEqual(c.request("POST", "/api/model/switch", {"model": "nope"})[0].status, 400)
+        self.assertEqual(c.request("POST", "/api/model/switch", {"model": "b", "mode": "short"})[0].status, 400)
+
+        st = self.switch("a")
+        self.assertEqual((st["model"], st["state"]), ("a", "ready"))
+        st = self.switch("b")
+        self.assertEqual((st["model"], st["state"], st["job"]["action"], st["job"]["code"]), ("b", "ready", "switch", 0))
+        self.assertIsNone(st["mode"])  # b has no modes even though its context size could be a mode's
+
+        st = self.switch("broken")
+        self.assertEqual(st["model"], "b")  # back to the one that ran before
+        self.assertEqual(st["job"]["fell_back"], "b")
+        self.assertIn("did not start", st["job"]["error"])
+        self.assertNotEqual(st["job"]["code"], 0)
+
+        # an older client that names only a mode gets the model that has it
+        resp, _ = c.request("POST", "/api/model/start", {"mode": "short", "replace": True})
+        self.assertEqual(resp.status, 200)
+        st = self.settle()
+        self.assertEqual(st["model"], "a")
+
+    def test_2_a_reply_that_names_another_model_switches_first(self):
+        c = self.c
+        self.switch("b")
+        _, view = c.request("POST", "/api/chats")
+        chat = view["chat"]["id"]
+        resp, _ = c.request("POST", f"/api/chats/{chat}/send", {"content": "hello", "model": "a"})
+        self.assertEqual(resp.status, 200)
+        events = list(c.events(chat))
+        self.assertIn({"t": "phase", "v": "switching"}, events)
+        self.assertEqual(events[-1]["status"], "done", events[-1])
+        _, st = c.request("GET", "/api/models")
+        self.assertEqual(st["model"], "a")
+        self.assertEqual(c.request("POST", f"/api/chats/{chat}/send", {"content": "x", "model": "zzz"})[0].status, 400)
+
+    def test_3_a_reply_during_a_switch_waits_for_it(self):
+        c = self.c
+        self.switch("a")
+        _, view = c.request("POST", "/api/chats")
+        chat = view["chat"]["id"]
+        self.assertEqual(c.request("POST", "/api/model/switch", {"model": "b"})[0].status, 200)
+        self.assertEqual(c.request("POST", "/api/model/switch", {"model": "a"})[0].status, 409)
+        resp, _ = c.request("POST", f"/api/chats/{chat}/send", {"content": "hello"})
+        self.assertEqual(resp.status, 200)
+        events = list(c.events(chat))
+        self.assertIn({"t": "phase", "v": "switching"}, events)
+        self.assertEqual(events[-1]["status"], "done", events[-1])
+        self.assertEqual(self.settle()["model"], "b")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -94,6 +94,15 @@ final class Commands {
         String arg = body.substring(space + 1).toLowerCase(Locale.ROOT);
         if (arg.indexOf(' ') >= 0) return out;
         if ("model".equals(name)) {
+            JSONArray models = a.models();
+            for (int i = 0; models != null && i < models.length(); i++) {
+                JSONObject m = models.optJSONObject(i);
+                if (m == null) continue;
+                String id = m.optString("id"), label = m.optString("label", id);
+                if (id.toLowerCase(Locale.ROOT).startsWith(arg) || label.toLowerCase(Locale.ROOT).startsWith(arg)) {
+                    out.add(new Item("/model " + id, "Switch to " + label, () -> run(a, "/model " + id)));
+                }
+            }
             JSONArray modes = a.status == null ? null : a.status.optJSONArray("modes");
             for (int i = 0; modes != null && i < modes.length(); i++) {
                 String mode = modes.optString(i);
@@ -234,7 +243,18 @@ final class Commands {
                 return;
             }
         }
-        Ui.toast(a, "There is no model mode called \"" + arg + "\".");
+        JSONArray models = a.models();
+        for (int i = 0; models != null && i < models.length(); i++) {
+            JSONObject m = models.optJSONObject(i);
+            if (m == null) continue;
+            String id = m.optString("id"), label = m.optString("label", id).toLowerCase(Locale.ROOT);
+            if (arg.equals(id.toLowerCase(Locale.ROOT)) || arg.equals(label) || arg.equals(label.replace(" ", ""))) {
+                if (id.equals(Api.str(a.status, "model")) && "ready".equals(a.state())) Ui.toast(a, m.optString("label", id) + " is already running.");
+                else a.switchModel(id);
+                return;
+            }
+        }
+        Ui.toast(a, "There is no model or model mode called \"" + arg + "\".");
     }
 
     private static void think(MainActivity a, String arg) {

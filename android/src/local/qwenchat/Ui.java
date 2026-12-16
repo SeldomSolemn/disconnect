@@ -183,6 +183,19 @@ final class Ui {
         if (Build.VERSION.SDK_INT < 33) toast(c, "Copied");
     }
 
+    /** A thin bar filled to {@code share} (0 to 1), in the style of the graphics memory bar. */
+    static LinearLayout bar(Context c, float share) {
+        LinearLayout track = row(c);
+        track.setBackground(round(c, color(c, R.color.surface2), 4));
+        track.setClipToOutline(true);
+        View fill = new View(c);
+        fill.setBackground(round(c, color(c, R.color.accent), 4));
+        share = Math.max(0.01f, Math.min(1f, share));
+        track.addView(fill, lp(0, dp(c, 8), share));
+        track.addView(new View(c), lp(0, dp(c, 8), 1f - share));
+        return track;
+    }
+
     static String seconds(double s) {
         if (s < 60) return Math.max(1, Math.round(s)) + " s";
         return (long) (s / 60) + " min " + Math.round(s % 60) + " s";
