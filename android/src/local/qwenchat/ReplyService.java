@@ -69,6 +69,7 @@ public final class ReplyService extends Service {
     private Notification notice(String channel, String chatId, String title, String text, boolean ongoing) {
         return new Notification.Builder(this, channel)
                 .setSmallIcon(R.drawable.ic_stat)
+                .setColor(Ui.color(this, R.color.accent)) // without one Android 16 draws the icon's badge as a blank white circle
                 .setContentTitle(title == null || title.isEmpty() ? getString(R.string.app_name) : title)
                 .setContentText(text)
                 .setContentIntent(open(chatId))

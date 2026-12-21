@@ -8,6 +8,7 @@ share the graphics memory.
 """
 
 import http.client
+import json
 import os
 import shutil
 import socket
@@ -40,6 +41,41 @@ def read_vram():
     if best is None:
         return None
     return {"used": best[0] // 1048576, "total": best[1] // 1048576}
+
+
+def server_vram(pids, proc=Path("/proc")):
+    """MiB of graphics memory these processes hold, as the kernel's graphics drivers count it, or None.
+
+    Each time a process opens the card it becomes a "client" with a count of its own (/proc/PID/fdinfo).
+    The same client can show under several file descriptors, so each is counted once. Drivers that
+    do not give the numbers (NVIDIA's own) leave nothing to add up: None.
+    """
+    seen, total, found = set(), 0, False
+    for pid in pids:
+        try:
+            entries = list((proc / str(pid) / "fdinfo").iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                text = entry.read_text()
+            except OSError:
+                continue
+            if "drm-client-id" not in text:
+                continue
+            fields = dict((key.strip(), value.strip()) for key, value in
+                          (line.split(":", 1) for line in text.splitlines() if ":" in line))
+            client = (fields.get("drm-pdev"), fields.get("drm-client-id"))
+            if client in seen:
+                continue
+            seen.add(client)
+            value = (fields.get("drm-resident-vram") or fields.get("drm-total-vram") or fields.get("drm-memory-vram") or "").split()
+            if not value or not value[0].isdigit():
+                continue
+            unit = value[1].lower() if len(value) > 1 else ""
+            total += int(value[0]) * {"kib": 1024, "mib": 1048576, "gib": 1073741824}.get(unit, 1)
+            found = True
+    return total // 1048576 if found else None
 
 
 def llama_servers(port=None):
@@ -92,12 +128,26 @@ def _contexts(spec, modes):
     return out
 
 
+def _vram(spec, modes):
+    """{mode: MiB} from a model's "vram" in the config: a number for every way it runs, or one for each mode.
+
+    A model without modes has the one way to run, under the key "".
+    """
+    given = spec.get("vram")
+    number = lambda value: isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0  # noqa: E731
+    if number(given):
+        return {mode: int(given) for mode in (modes or [""])}
+    if isinstance(given, dict):
+        return {str(mode): int(size) for mode, size in given.items() if str(mode) in (modes or [""]) and number(size)}
+    return {}
+
+
 def model_list(cfg):
     """The models to choose from. Without "models" in the config: the one launcher and its modes."""
     models = cfg.get("models") or {}
     if not models:
         return [{"id": "default", "label": "", "launcher": cfg["launcher"], "modes": list(cfg["modes"]),
-                 "default_mode": None, "match": "", "contexts": {}, "efforts": {}}]
+                 "default_mode": None, "match": "", "contexts": {}, "efforts": {}, "vram": {}}]
     out = []
     for key, spec in models.items():
         spec = spec or {}
@@ -117,6 +167,8 @@ def model_list(cfg):
             # thinking levels this model is sent another level for (fit_effort)
             "efforts": {str(level): str(sent) for level, sent in efforts.items() if sent}
                        if isinstance(efforts, dict) else {},
+            # MiB of graphics memory each mode takes, as far as the config says; what is measured comes first
+            "vram": _vram(spec, modes),
         })
     return out
 
@@ -131,6 +183,13 @@ class Model:
         self.switching = threading.Lock()  # held by the worker for the whole of a start, stop or switch
         self.job = None  # {"action", "model", "label", "mode", "phase", "started", "output", "running", "code", "error"}
         self.last = None  # (model id, mode) this gateway last started
+        # What each model took of the graphics memory when it ran, measured from its server process:
+        # {model id: {mode or "": [MiB at most in the run before, MiB at most in this run]}}. The larger
+        # of the two is the estimate, so a new run that has not filled its context yet does not lower it.
+        self.vram_file = Path(cfg["data_dir"]) / "vram.json" if cfg.get("data_dir") else None
+        self.vram_seen = self._load_vram()
+        self.vram_pids, self.vram_noted = None, set()  # the server processes being measured; (model, mode) noted for them
+        self.vram_at, self.vram_held = 0.0, None  # when their memory was last read, and what they held
 
     # ---- which model ----------------------------------------------------------------------
     def _identify(self, props):
@@ -151,8 +210,69 @@ class Model:
         return modes
 
     def models_view(self):
-        return [{"id": m["id"], "label": m["label"], "modes": m["modes"], "default_mode": m["default_mode"]}
+        return [{"id": m["id"], "label": m["label"], "modes": m["modes"], "default_mode": m["default_mode"],
+                 "vram": self.vram_estimates(m)}
                 for m in self.models]
+
+    # ---- what a model takes of the graphics memory ------------------------------------------
+    def _load_vram(self):
+        try:
+            data = json.loads(self.vram_file.read_text()) if self.vram_file else {}
+        except (OSError, ValueError):
+            return {}
+        seen = {}
+        for model, modes in (data.items() if isinstance(data, dict) else ()):
+            for mode, pair in (modes.items() if isinstance(modes, dict) else ()):
+                if isinstance(pair, list) and len(pair) == 2 and all(isinstance(n, int) and not isinstance(n, bool) for n in pair):
+                    seen.setdefault(str(model), {})[str(mode)] = pair
+        return seen
+
+    def vram_estimates(self, spec):
+        """{mode or "": MiB} for a model: what it took when it last ran, else what the config says."""
+        out = dict(spec["vram"])
+        with self.lock:  # another request may be noting a reading
+            seen = {mode: list(pair) for mode, pair in self.vram_seen.get(spec["id"], {}).items()}
+        for mode, pair in seen.items():
+            if (mode in spec["modes"] or (not mode and not spec["modes"]) or spec["id"] == "default") and max(pair) > 0:
+                out[mode] = max(pair)
+        return out
+
+    def _measure(self, pids, model, mode, settled):
+        """MiB the model server holds right now, or None where the driver does not say. Read at most every
+        few seconds. `settled`: the model is loaded and awake, so the figure counts as what this model takes."""
+        pids = tuple(pids)
+        with self.lock:
+            now, fresh = time.time(), self.vram_pids != pids
+            if not fresh and now - self.vram_at < 4:
+                return self.vram_held
+            self.vram_at, self.vram_pids = now, pids
+        held = server_vram(pids)
+        with self.lock:
+            self.vram_held = held
+            if fresh:
+                self.vram_noted = set()
+            if held and settled and model is not None:
+                key = (model, mode or "")
+                pair = self.vram_seen.setdefault(key[0], {}).setdefault(key[1], [0, 0])
+                if key not in self.vram_noted:
+                    # another run of this model in this mode: what the last one reached is kept beside it
+                    self.vram_noted.add(key)
+                    pair[0], pair[1] = pair[1], 0
+                if held >= pair[1] + 16:  # a context filling up adds a few MiB at a time: not worth a write each
+                    pair[1] = held
+                    self._save_vram()
+        return held
+
+    def _save_vram(self):
+        if not self.vram_file:
+            return
+        try:
+            self.vram_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.vram_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.vram_seen))
+            os.replace(tmp, self.vram_file)
+        except OSError:
+            pass  # the estimate is then only kept while the gateway runs
 
     # ---- status ----------------------------------------------------------------------------
     def status(self, slots=False):
@@ -200,7 +320,15 @@ class Model:
         vram = read_vram()
         if vram:
             out["vram"] = vram
-        out["servers"] = len(llama_servers(self.upstream.port))
+        pids = llama_servers(self.upstream.port)
+        out["servers"] = len(pids)
+        if pids and vram:
+            # what stopping the model would give back, and the estimate for the next time it is started
+            settled = out["state"] == "ready" and not out.get("sleeping")
+            held = self._measure(pids, out.get("model"), out.get("mode"), settled)
+            if held is not None:
+                vram["model"] = held
+                out["models"] = self.models_view()
         with self.lock:
             if self.job:
                 job = dict(self.job)

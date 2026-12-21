@@ -26,6 +26,7 @@ import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -58,6 +59,7 @@ public final class MainActivity extends Activity implements MessageView.Host {
         final StringBuilder content = new StringBuilder(), reasoning = new StringBuilder();
         long since, thinkStart, thinkEnd;
         boolean thinkTimed = true;
+        boolean onPhone; // written by the model on the phone
         MessageView view;
         AtomicBoolean cancel;
         /** Tool calls finished so far in this reply, and the one being made right now (or null). */
@@ -71,19 +73,141 @@ public final class MainActivity extends Activity implements MessageView.Host {
         long askSince, waited; // time spent waiting for your answer does not count as thinking
     }
 
-    /** A scroll view that knows whether a finger is on it, so new text never fights the reader. */
-    static final class ChatScroll extends ScrollView {
-        boolean touching;
+    /**
+     * The conversation's scroll view. It keeps the end in view while a reply grows ("following"), and only the
+     * reader stops that: by dragging or flinging towards earlier messages. Where the view happens to be scrolled
+     * says nothing about it, so a code block or a tool card that makes the conversation much taller at once changes
+     * nothing. Arriving back at the end, however that happens, follows again.
+     */
+    static class ChatScroll extends ScrollView {
+        private final int slop; // how far from the end still counts as at the end, and how far a drag must go to leave it
+        private boolean following = true, touching, coasting, wheel, behind;
+        private int downY;
+        /** Run when following starts or stops: the button that goes to the newest message shows and hides with it. */
+        Runnable changed;
 
         ChatScroll(Context c) {
             super(c);
+            slop = Ui.dp(c, 28);
+        }
+
+        boolean following() {
+            return following;
+        }
+
+        private void set(boolean on) {
+            if (following == on) return;
+            following = on;
+            if (changed != null) changed.run();
+        }
+
+        /** Where the view is scrolled when the end of the conversation is at its lower edge. */
+        private int end() {
+            if (getChildCount() == 0) return 0;
+            return Math.max(0, getChildAt(0).getHeight() - (getHeight() - getPaddingTop() - getPaddingBottom()));
+        }
+
+        /** The view's own scroller (a fling, the glide to the end) has come to rest: nothing has moved for a moment. */
+        private final Runnable rest = () -> {
+            coasting = false;
+            settle();
+        };
+
+        private void coast() {
+            coasting = true;
+            removeCallbacks(rest);
+            postDelayed(rest, 200);
+        }
+
+        /**
+         * Puts the end of the conversation in view, when it is being followed and the reader's hand is off it.
+         * A finger on the screen or a scroll that is still running is never interrupted: this is done when it is over.
+         */
+        void settle() {
+            if (!following) return;
+            if (touching || coasting) {
+                behind = true;
+                return;
+            }
+            behind = false;
+            int end = end();
+            if (getScrollY() != end) scrollTo(0, end);
+        }
+
+        /** Follow the end again and go there: at once, or ({@code glide}) in a short scroll. */
+        void follow(boolean glide) {
+            set(true);
+            if (glide && isLaidOut() && !touching) {
+                coast(); // the view's own scroller takes it there, which also ends a fling that is still running
+                smoothScrollTo(0, end());
+            } else {
+                settle();
+            }
         }
 
         @Override
         public boolean dispatchTouchEvent(MotionEvent e) {
             int action = e.getActionMasked();
-            touching = action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL;
-            return super.dispatchTouchEvent(e);
+            if (action == MotionEvent.ACTION_DOWN) {
+                touching = true; // the view stops its own scroller when it is touched
+                coasting = false;
+                removeCallbacks(rest);
+                downY = getScrollY();
+            }
+            boolean used = super.dispatchTouchEvent(e);
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                touching = false;
+                if (behind) settle(); // the reply grew under the finger
+            }
+            return used;
+        }
+
+        @Override
+        public void fling(int velocityY) {
+            if (velocityY < 0) {
+                if (canScrollVertically(-1)) set(false); // thrown towards earlier messages
+            } else if (following) {
+                return; // thrown towards the end while following it: there is nowhere further to go
+            }
+            coast();
+            super.fling(velocityY);
+        }
+
+        @Override
+        public boolean dispatchGenericMotionEvent(MotionEvent e) {
+            wheel = true; // a mouse wheel or a trackpad scrolls without a touch
+            try {
+                return super.dispatchGenericMotionEvent(e);
+            } finally {
+                wheel = false;
+            }
+        }
+
+        @Override
+        public boolean performAccessibilityAction(int action, Bundle arguments) {
+            // a screen reader's "scroll back" is the reader going to earlier messages as well
+            if (action == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD || action == android.R.id.accessibilityActionScrollUp) set(false);
+            return super.performAccessibilityAction(action, arguments);
+        }
+
+        @Override
+        protected void onScrollChanged(int x, int y, int oldX, int oldY) {
+            super.onScrollChanged(x, y, oldX, oldY);
+            if (y < oldY) {
+                // only the reader's own hand leaves the end: a drag of some length, or the wheel
+                if (touching && downY - y > slop || wheel) set(false);
+            } else if (y > oldY && y >= end() - slop) {
+                set(true);
+            }
+            if (coasting) coast();
+        }
+
+        @Override
+        protected void onLayout(boolean moved, int l, int t, int r, int b) {
+            super.onLayout(moved, l, t, r, b);
+            // the conversation grew, or the keyboard took or gave back room
+            if (following) settle();
+            else if (!touching && !coasting && getScrollY() >= end()) post(() -> { if (getScrollY() >= end()) set(true); });
         }
     }
 
@@ -148,8 +272,12 @@ public final class MainActivity extends Activity implements MessageView.Host {
     private LinearLayout queueBox;
     private ImageView queueButton;
     private List<Attach> files; // text files waiting to go with the next message
-    private static final int REQ_ATTACH = 7, REQ_NOTIFY = 8;
+    private static final int REQ_ATTACH = 7, REQ_NOTIFY = 8, REQ_IMPORT = 9;
     private JSONArray chats = new JSONArray();
+    private JSONArray serverChats = new JSONArray(); // the server's part of the list; the chats kept on the phone join it
+    /** No session with the server (never set up, or signed out) while a model on the phone keeps the app usable. */
+    private boolean needSignIn;
+    Runnable phoneSection; // repaints the phone's part of the model sheet while it is open
     private Live live;
     private long editing = -1;
     private int editingFiles;
@@ -162,11 +290,11 @@ public final class MainActivity extends Activity implements MessageView.Host {
     private SlashMenu slash;
     private View scrim, chipDot, footDot;
     private ChatScroll scroll;
-    private TextView title, chipText, emptySub, effortView, contextView, footModel;
+    private TextView title, chipText, emptySub, emptyStart, effortView, contextView, footModel;
     private EditText input;
     private ImageView sendButton, attachButton, jump;
     private final Map<Long, MessageView> views = new HashMap<>();
-    private boolean stick = true, drawerOpen, renderQueued;
+    private boolean drawerOpen, renderQueued;
     private long renderGap = 70;
 
     // ---------------------------------------------------------------------------------------------
@@ -178,8 +306,12 @@ public final class MainActivity extends Activity implements MessageView.Host {
         prefs = app.prefs;
         files = app.files;
         if (prefs.server().isEmpty() || prefs.cookie() == null) {
-            openSetup(null);
-            return;
+            // without a session there is still the model on the phone, once one is there
+            if (app.phone.models.installed().isEmpty()) {
+                openSetup(null);
+                return;
+            }
+            needSignIn = true;
         }
         buildUi();
         ready = true;
@@ -222,9 +354,19 @@ public final class MainActivity extends Activity implements MessageView.Host {
         api.signedOut = this::signedOut;
         ReplyService.stop(this);
         BubbleService.hide(this); // its chat is in the list here
+        app.phone.screen(true);
+        app.phone.changed = this::phoneChanged;
+        app.phone.models.changed = () -> {
+            if (phoneSection != null && alive()) phoneSection.run();
+        };
+        PhoneService.seen(this);
+        renderStatus();
         resync();
         refreshChats();
-        loadPrompts();
+        if (!needSignIn) {
+            loadPrompts();
+            app.phone.models.refresh(null);
+        }
         pollStatus();
         ui.removeCallbacks(ticker);
         ui.postDelayed(ticker, 1000);
@@ -236,8 +378,11 @@ public final class MainActivity extends Activity implements MessageView.Host {
         if (!ready) return;
         started = false;
         api.signedOut = null;
+        app.phone.screen(false); // a reply the phone finishes from here on, or a question it has, gets a notification
+        app.phone.changed = null;
+        app.phone.models.changed = null;
         saveDraft();
-        if (live != null && live.asking == null && chatId != null && !isFinishing()) {
+        if (live != null && live.asking == null && chatId != null && !isFinishing() && !app.phone.writing(chatId)) {
             // keep watching from a small service, so a notification can say when the reply is done
             ReplyService.watch(this, chatId, chat == null ? "" : chat.optString("title"), live.seq);
         }
@@ -290,6 +435,10 @@ public final class MainActivity extends Activity implements MessageView.Host {
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == REQ_IMPORT && result == RESULT_OK && data != null && data.getData() != null && ready) {
+            app.phone.models.importFile(data.getData());
+            return;
+        }
         if (request != REQ_ATTACH || result != RESULT_OK || data == null || !ready) return;
         List<Uri> uris = new ArrayList<>();
         ClipData clip = data.getClipData();
@@ -305,6 +454,16 @@ public final class MainActivity extends Activity implements MessageView.Host {
                 .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
         try {
             startActivityForResult(pick, REQ_ATTACH);
+        } catch (RuntimeException e) {
+            Ui.toast(this, "This phone has no file picker.");
+        }
+    }
+
+    /** A model file that is already on the phone, picked with Android's file picker. */
+    void importModel() {
+        Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
+        try {
+            startActivityForResult(pick, REQ_IMPORT);
         } catch (RuntimeException e) {
             Ui.toast(this, "This phone has no file picker.");
         }
@@ -379,9 +538,10 @@ public final class MainActivity extends Activity implements MessageView.Host {
         chipDot = new View(this);
         chip.addView(chipDot, Ui.margins(Ui.lp(dp(8), dp(8)), 0, 0, dp(7), 0));
         chipText = Ui.text(this, "…", 13.5f, R.color.text);
+        Ui.singleLine(chipText);
+        chipText.setMaxWidth(dp(190)); // a long model name leaves the chat's title its room
         chip.addView(chipText);
         chip.setOnClickListener(v -> Sheets.model(this));
-        chip.setContentDescription("Model");
         bar.addView(chip);
         main.addView(bar, Ui.lp(Ui.MATCH, Ui.WRAP));
         main.addView(line(), Ui.lp(Ui.MATCH, Math.max(1, dp(1))));
@@ -403,6 +563,10 @@ public final class MainActivity extends Activity implements MessageView.Host {
         emptySub.setGravity(Gravity.CENTER);
         emptySub.setPadding(0, dp(8), 0, 0);
         empty.addView(emptySub);
+        emptyStart = Ui.button(this, "", Ui.PLAIN);
+        emptyStart.setVisibility(View.GONE);
+        emptyStart.setOnClickListener(v -> Sheets.model(this));
+        empty.addView(emptyStart, Ui.margins(Ui.lp(Ui.WRAP, Ui.WRAP), 0, dp(16), 0, 0));
         content.addView(empty, new FrameLayout.LayoutParams(Ui.MATCH, Ui.WRAP, Gravity.CENTER));
         jump = new ImageView(this);
         jump.setImageResource(R.drawable.ic_down);
@@ -412,11 +576,8 @@ public final class MainActivity extends Activity implements MessageView.Host {
         jump.setElevation(dp(3));
         jump.setContentDescription("Go to the newest message");
         jump.setVisibility(View.GONE);
-        jump.setOnClickListener(v -> {
-            stick = true;
-            jump.setVisibility(View.GONE);
-            scroll.smoothScrollTo(0, list.getHeight());
-        });
+        jump.setOnClickListener(v -> scroll.follow(true));
+        scroll.changed = this::paintJump;
         FrameLayout.LayoutParams jumpParams = new FrameLayout.LayoutParams(dp(40), dp(40), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
         jumpParams.bottomMargin = dp(10);
         content.addView(jump, jumpParams);
@@ -427,18 +588,7 @@ public final class MainActivity extends Activity implements MessageView.Host {
         upperColumn.addView(content, Ui.lp(Ui.MATCH, 0, 1));
         main.addView(upper, Ui.lp(Ui.MATCH, 0, 1));
 
-        scroll.setOnScrollChangeListener((v, x, y, oldX, oldY) -> {
-            stick = y + scroll.getHeight() >= list.getHeight() - dp(28);
-            jump.setVisibility(stick || messages.isEmpty() ? View.GONE : View.VISIBLE);
-        });
-        list.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
-            if (stick && !scroll.touching) scroll.scrollTo(0, list.getHeight());
-        });
-        scroll.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
-            if (stick && b - t != ob - ot) scroll.post(() -> scroll.scrollTo(0, list.getHeight()));
-        });
-
-        // notice (model not running, editing) and composer
+        // notice (editing, a model being started, a start that failed) and composer
         notice = Ui.column(this);
         notice.setVisibility(View.GONE);
         notice.setBackground(Ui.round(this, Ui.color(this, R.color.surface2), 14, Ui.color(this, R.color.border)));
@@ -561,7 +711,10 @@ public final class MainActivity extends Activity implements MessageView.Host {
         meta.addView(effortView);
         toolsView = Ui.action(this, "");
         toolsView.setVisibility(View.GONE);
-        toolsView.setOnClickListener(v -> Sheets.tools(this, false));
+        toolsView.setOnClickListener(v -> {
+            if (toPhone()) PhoneSheet.tools(this);
+            else Sheets.tools(this, false);
+        });
         meta.addView(toolsView);
         contextView = Ui.text(this, "", 12.5f, R.color.muted);
         contextView.setGravity(Gravity.END);
@@ -659,13 +812,22 @@ public final class MainActivity extends Activity implements MessageView.Host {
     }
 
     void call(String method, String path, JSONObject body, Api.Ok ok, Api.Err err) {
-        api.call(method, path, body, result -> {
+        app.phone.discard(method, path); // a chat that is deleted takes a reply the phone is writing in it along
+        call(app.phone.takes(method, path), method, path, body, ok, err);
+    }
+
+    /** {@code onPhone}: answered by the app itself (a chat kept on the phone, a reply its model writes), not by the server. */
+    private void call(boolean onPhone, String method, String path, JSONObject body, Api.Ok ok, Api.Err err) {
+        Api.Ok done = result -> {
             if (alive()) ok.run(result);
-        }, failure -> {
+        };
+        Api.Err failed = failure -> {
             if (!alive()) return;
             if (err != null) err.run(failure);
             else fail(failure);
-        });
+        };
+        if (onPhone) app.phone.call(method, path, body, done, failed);
+        else api.call(method, path, body, done, failed);
     }
 
     void fail(Api.Failure failure) {
@@ -690,7 +852,34 @@ public final class MainActivity extends Activity implements MessageView.Host {
     private void signedOut() {
         if (!alive()) return;
         prefs.setCookie(null);
+        if (!app.phone.models.installed().isEmpty()) {
+            // the model on the phone and its chats do not need the server: stay, and say how to sign in again
+            if (!needSignIn) {
+                needSignIn = true;
+                serverChats = new JSONArray();
+                mergeChats();
+            }
+            // the request that found this out is not answered: nothing waits for it any more
+            sending = false;
+            if (live != null && !live.onPhone) {
+                stopFollowing();
+                live = null;
+            }
+            renderAll();
+            renderStatus();
+            return;
+        }
         openSetup("You were signed out. Enter the password again.");
+    }
+
+    /** Whether there is a session with the server. Without one, only the model on the phone can answer. */
+    boolean signedIn() {
+        return !needSignIn;
+    }
+
+    /** Whether the server has been heard from: there is a session and it answered the last time it was asked. */
+    boolean serverKnown() {
+        return !needSignIn && reachable && status != null;
     }
 
     void signOut() {
@@ -703,11 +892,37 @@ public final class MainActivity extends Activity implements MessageView.Host {
     // ---------------------------------------------------------------------------------------------
     // chats
     void refreshChats() {
-        get("/api/chats", result -> {
+        mergeChats(); // the chats on the phone are there at once, and without a connection
+        if (needSignIn) return;
+        api.get("/api/chats", result -> {
+            if (!alive()) return;
             JSONArray rows = result.optJSONArray("chats");
-            chats = rows == null ? new JSONArray() : rows;
-            renderChatRows();
+            serverChats = rows == null ? new JSONArray() : rows;
+            mergeChats();
+        }, failure -> {
+            // with a model on the phone the list simply shows what is here; without one this is worth saying
+            if (alive() && app.phone.models.installed().isEmpty() && app.phone.store.list().isEmpty()) fail(failure);
         });
+    }
+
+    /** The server's chats and the ones kept on the phone as one list: pinned ones first, then the latest first. */
+    private void mergeChats() {
+        List<JSONObject> pinned = new ArrayList<>(), others = new ArrayList<>();
+        for (int i = 0; i < serverChats.length(); i++) {
+            JSONObject row = serverChats.optJSONObject(i);
+            if (row != null) (row.optBoolean("pinned") ? pinned : others).add(row);
+        }
+        boolean local = false;
+        for (JSONObject row : app.phone.store.list()) {
+            (row.optBoolean("pinned") ? pinned : others).add(row);
+            local = true;
+        }
+        if (local) java.util.Collections.sort(others, (a, b) -> Double.compare(b.optDouble("updated", 0), a.optDouble("updated", 0)));
+        JSONArray all = new JSONArray();
+        for (JSONObject row : pinned) all.put(row);
+        for (JSONObject row : others) all.put(row);
+        chats = all;
+        renderChatRows();
     }
 
     private void renderChatRows() {
@@ -762,6 +977,11 @@ public final class MainActivity extends Activity implements MessageView.Host {
                 return true;
             });
             line.addView(view, Ui.lp(0, Ui.WRAP, 1));
+            if (row.optBoolean("local")) {
+                TextView where = Ui.text(this, "on phone", 12, R.color.muted);
+                where.setContentDescription("kept on this phone");
+                line.addView(where);
+            }
             ImageView delete = Ui.iconButton(this, R.drawable.ic_close, "Delete " + name);
             delete.setAlpha(0.55f);
             delete.setPadding(dp(11), dp(11), dp(11), dp(11));
@@ -804,7 +1024,7 @@ public final class MainActivity extends Activity implements MessageView.Host {
         files.clear();
         messages.clear();
         views.clear();
-        stick = true;
+        scroll.follow(false);
         restoreDraft();
         renderAll();
         renderChatRows();
@@ -819,7 +1039,7 @@ public final class MainActivity extends Activity implements MessageView.Host {
             files.clear();
             pendingSkill = null;
             views.clear();
-            stick = true;
+            scroll.follow(false);
             applyView(view);
             restoreDraft();
             renderChatRows();
@@ -829,10 +1049,19 @@ public final class MainActivity extends Activity implements MessageView.Host {
     /** Fetch the open chat again: after the app comes back, or when a reply ended while we were away. */
     private void resync() {
         if (chatId == null) return;
+        String kept = app.phone.movedTo(chatId);
+        if (kept != null) { // its last exchange could not be given to the server: it goes on as a chat on the phone
+            openChat(kept);
+            return;
+        }
         int token = epoch;
-        api.get("/api/chats/" + chatId, view -> {
+        String path = "/api/chats/" + chatId;
+        boolean onPhone = app.phone.takes("GET", path);
+        if (!onPhone && needSignIn) return; // what is on the screen is all there is until the server is signed in to
+        Api.Ok shown = view -> {
             if (alive() && token == epoch) applyView(view);
-        }, failure -> {
+        };
+        Api.Err failed = failure -> {
             if (!alive() || token != epoch) return;
             if (failure.status == 404) {
                 Ui.toast(this, failure.getMessage());
@@ -840,7 +1069,9 @@ public final class MainActivity extends Activity implements MessageView.Host {
             } else if (started) {
                 ui.postDelayed(() -> { if (started && token == epoch) resync(); }, 3000);
             }
-        });
+        };
+        if (onPhone) app.phone.call("GET", path, null, shown, failed);
+        else api.get(path, shown, failed);
     }
 
     private void applyView(JSONObject view) {
@@ -867,6 +1098,7 @@ public final class MainActivity extends Activity implements MessageView.Host {
             l.seq = now.optInt("seq");
             l.phase = now.optString("phase");
             l.since = SystemClock.elapsedRealtime();
+            l.onPhone = "phone".equals(now.optString("by")); // said by the view: the reply may be over by now
             JSONObject asking = now.optJSONObject("asking");
             if (asking != null && "need".equals(asking.optString("state"))) {
                 l.running = asking; // allowed already: the reply only waits for the phone's position
@@ -898,7 +1130,8 @@ public final class MainActivity extends Activity implements MessageView.Host {
 
     private void follow() {
         final Live mine = live;
-        mine.cancel = api.follow(chatId, mine.seq, event -> live != mine || !alive() || onEvent(mine, event), this::signedOut);
+        Api.Events events = event -> live != mine || !alive() || onEvent(mine, event);
+        mine.cancel = mine.onPhone ? app.phone.follow(chatId, mine.seq, events) : api.follow(chatId, mine.seq, events, this::signedOut);
     }
 
     private void stopFollowing() {
@@ -952,7 +1185,7 @@ public final class MainActivity extends Activity implements MessageView.Host {
                 l.askSince = asking ? now : 0;
                 l.asking = asking ? event : null;
                 l.askIndex = asking ? event.optInt("i", -1) : -1;
-                if (asking) stick = true; // bring the question into view
+                if (asking) scroll.follow(false); // bring the question into view
                 if (!running && !asking && !need) l.searches = withCall(l, event);
                 else if (Api.str(event, "detail") != null) l.details.put(event.optInt("i", -1), event.optString("detail"));
                 if (need) supply(l, event);
@@ -980,8 +1213,19 @@ public final class MainActivity extends Activity implements MessageView.Host {
                 renderAll();
                 refreshChats();
                 pollSoon();
-                // a waiting message was sent and its reply has begun, or the list of waiting ones may have changed
-                if (event.optBoolean("next") || queue.length() > 0) resync();
+                String kept = Api.str(event, "moved");
+                if (kept != null) {
+                    // the phone wrote it in a chat of the server's, and the server could not be given it
+                    String why = Api.str(event, "moved_why");
+                    Ui.toast(this, (why == null ? "The server could not be reached" : "The server did not take the reply (" + why + ")")
+                            + ", so this conversation goes on as a chat on this phone.");
+                    app.phone.movedTo(chatId); // said here: opening the server's chat later shows the server's chat
+                    openChat(kept);
+                    return true;
+                }
+                // a waiting message was sent and its reply has begun, or the list of waiting ones may have changed;
+                // or the phone wrote this reply and the server has it now, under the numbers it gave the messages
+                if (event.optBoolean("next") || queue.length() > 0 || event.optBoolean("synced")) resync();
                 return true;
             }
             case "idle":
@@ -1003,7 +1247,11 @@ public final class MainActivity extends Activity implements MessageView.Host {
             call.put("kind", event.optString("kind", "web")).put("label", event.optString("label", "Web search"));
             for (String key : new String[]{"error", "out"}) if (Api.str(event, key) != null) call.put(key, Api.str(event, key));
             if (l.details.get(index) != null) call.put("detail", l.details.get(index));
-            l.searches.put(index, call);
+            // a new list each time: the view draws the calls again when it is given another list
+            JSONArray next = new JSONArray();
+            for (int i = 0; i < l.searches.length(); i++) next.put(l.searches.opt(i));
+            next.put(index, call);
+            l.searches = next;
         } catch (JSONException ignored) {
             // a call that cannot be listed is still part of the stored reply
         }
@@ -1026,7 +1274,9 @@ public final class MainActivity extends Activity implements MessageView.Host {
             boolean isLive = live != null && m.id == live.messageId;
             String signature = isLive ? "live" : m.signature();
             MessageView view = views.get(m.id);
-            if (view == null || !signature.equals(view.signature)) {
+            // the reply that was being written has ended: its view goes on as the finished one, so nothing jumps
+            boolean kept = view != null && !isLive && view.ended(m, signature);
+            if (!kept && (view == null || !signature.equals(view.signature))) {
                 boolean open = view != null && view.thoughtsOpen();
                 view = new MessageView(this, m, this);
                 view.signature = signature;
@@ -1053,7 +1303,7 @@ public final class MainActivity extends Activity implements MessageView.Host {
         }
         views.keySet().retainAll(keep);
         empty.setVisibility(messages.isEmpty() ? View.VISIBLE : View.GONE);
-        if (messages.isEmpty()) jump.setVisibility(View.GONE);
+        paintJump();
         paintLive();
         renderFiles();
         renderComposer();
@@ -1064,25 +1314,39 @@ public final class MainActivity extends Activity implements MessageView.Host {
         renderContext();
     }
 
+    /** The button that goes to the newest message: there while the reader is somewhere earlier in the conversation. */
+    private void paintJump() {
+        jump.setVisibility(scroll.following() || messages.isEmpty() ? View.GONE : View.VISIBLE);
+    }
+
     private void paintLive() {
         Live l = live;
         if (l == null || l.view == null) return;
         long now = SystemClock.elapsedRealtime();
+        boolean answering = l.content.length() > 0;
         String think = null;
+        boolean thinking = false; // the thoughts line is counting: it says that the model is at work
         if (l.reasoning.length() > 0) {
-            boolean over = l.thinkEnd > 0 || l.content.length() > 0;
+            boolean over = l.thinkEnd > 0 || answering;
             double took = Math.max(0, (l.thinkEnd > 0 ? l.thinkEnd : now) - l.thinkStart - l.waited) / 1000.0;
+            thinking = l.thinkTimed && l.asking == null && !over;
             think = !l.thinkTimed || l.asking != null ? "Thoughts" : (over ? "Thought for " : "Thinking… ") + Ui.seconds(took);
         }
         l.view.showSearches(l.searches, l.running, l.asking, l.askIndex, webService);
+        // what the reply waits for gets a line of its own only when nothing else shows that it is going on
         String text = "";
         if (l.running != null || l.asking != null) {
             text = ""; // the line for the call says it
         } else if ("compacting".equals(l.phase)) {
             text = "Making room: writing notes on the earlier messages…";
-        } else if (l.content.length() == 0 && l.searches.length() > 0 && !"thinking".equals(l.phase)) {
+        } else if (answering || thinking) {
+            text = ""; // the answer is growing, or the thoughts line counts
+        } else if (l.searches.length() > 0) {
             text = "Reading the results…";
-        } else if (l.content.length() == 0 && l.reasoning.length() == 0) {
+        } else if (l.onPhone) {
+            text = l.reasoning.length() > 0 ? "" : "loading".equals(l.phase) ? "Loading the model on this phone…"
+                    : "prompt".equals(l.phase) ? "Reading the conversation…" : "Starting…";
+        } else if (l.reasoning.length() == 0) {
             if ("waking".equals(l.phase)) {
                 text = "Waking the model…";
             } else if ("switching".equals(l.phase)) {
@@ -1132,9 +1396,12 @@ public final class MainActivity extends Activity implements MessageView.Host {
         boolean something = input.getText().toString().trim().length() > 0 || editing < 0 && (!files.isEmpty() || pendingSkill != null);
         boolean usable = writing || !sending && something;
         sendButton.setAlpha(usable ? 1f : 0.35f);
-        queueButton.setVisibility(writing && something && editing < 0 ? View.VISIBLE : View.GONE);
+        // the phone's model takes one message at a time: nothing waits in line behind its reply
+        boolean lines = writing && !live.onPhone && !toPhone();
+        queueButton.setVisibility(lines && something && editing < 0 ? View.VISIBLE : View.GONE);
         queueButton.setAlpha(sending ? 0.35f : 1f);
-        input.setHint(editing >= 0 ? "Edit your message" : writing ? "Message: sent when the reply is done" : "Message, or / for commands");
+        input.setHint(editing >= 0 ? "Edit your message" : lines ? "Message: sent when the reply is done"
+                : toPhone() ? "Message to the model on this phone" : "Message, or / for commands");
         attachButton.setVisibility(editing >= 0 ? View.GONE : View.VISIBLE);
         fileBox.setVisibility(editing >= 0 || files.isEmpty() && pendingSkill == null ? View.GONE : View.VISIBLE);
     }
@@ -1311,6 +1578,34 @@ public final class MainActivity extends Activity implements MessageView.Host {
     void sendText(String text, String when) {
         boolean withFiles = editing < 0 && (!files.isEmpty() || pendingSkill != null);
         if (text.trim().isEmpty() && !withFiles || sending || live != null && editing >= 0) return;
+        if (live != null && (live.onPhone || toPhone())) {
+            Ui.toast(this, live.onPhone ? "The phone's model is still writing. Stop it, or wait until it is done."
+                    : "Wait until the reply is done, or stop it: the phone's model answers one message at a time.");
+            return;
+        }
+        if (!toPhone() && needSignIn) {
+            Ui.toast(this, "Sign in to the server first (the model sheet has it), or let the model on this phone answer.");
+            return;
+        }
+        if (toPhone() && chatId != null && chat == null && !LocalStore.isLocal(chatId)) {
+            // a chat of the server's that could not be loaded (no connection since the app was started): nothing
+            // of it is here to give the phone's model, so this message starts a chat on the phone
+            chatId = null;
+            epoch++;
+        }
+        if (toPhone() && app.phone.models.active() == null) {
+            Ui.toast(this, app.phone.available() ? "No model is on this phone yet." : LocalLlama.problem());
+            if (app.phone.available()) Sheets.model(this);
+            return;
+        }
+        if (toPhone() && pendingSkill != null) {
+            Ui.toast(this, "Skills are read by the model on the server. Take the skill off, or send this to the desktop model.");
+            return;
+        }
+        if (!toPhone() && LocalStore.isLocal(chatId) && editing >= 0) {
+            Ui.toast(this, "This chat is kept on the phone. Edit it with the phone's model, or send a new message to move it to the server.");
+            return;
+        }
         sending = true;
         renderComposer();
         askAboutNotifications();
@@ -1327,6 +1622,22 @@ public final class MainActivity extends Activity implements MessageView.Host {
             return;
         }
         int token = epoch;
+        if (toPhone()) {
+            // a chat that starts with the phone's model is kept on the phone: no server has to be there
+            call(true, "POST", "/api/chats", null, view -> {
+                if (token != epoch) {
+                    failed.run();
+                    return;
+                }
+                chat = view.optJSONObject("chat");
+                chatId = chat == null ? null : chat.optString("id");
+                then.run();
+            }, failure -> {
+                failed.run();
+                fail(failure);
+            });
+            return;
+        }
         final JSONObject tools = pendingTools; // chosen before the chat exists on the server; applied right after
         call("POST", "/api/chats", null, view -> {
             if (token != epoch) {
@@ -1379,7 +1690,51 @@ public final class MainActivity extends Activity implements MessageView.Host {
         }
         int token = epoch;
         String id = chatId;
-        call("POST", "/api/chats/" + id + "/send", body, view -> {
+        if (!toPhone() && LocalStore.isLocal(id)) {
+            // the desktop model is to go on with a chat that is kept on the phone: the server gets the chat first
+            String draft = text;
+            app.phone.upload(id, moved -> {
+                if (!alive()) return;
+                prefs.setDraft(id, null);
+                if (token != epoch || !id.equals(chatId)) {
+                    sending = false;
+                    refreshChats();
+                    return;
+                }
+                chatId = moved;
+                try {
+                    chat.put("id", moved);
+                } catch (JSONException ignored) {
+                    // a text is always accepted
+                }
+                // the chat as the server has it now: its messages have the server's numbers from here on
+                call(false, "GET", "/api/chats/" + moved, null, view -> {
+                    if (token != epoch) {
+                        sending = false;
+                        refreshChats();
+                        return;
+                    }
+                    applyView(view);
+                    refreshChats();
+                    post(draft, when);
+                }, failure -> {
+                    sending = false;
+                    renderAll();
+                    refreshChats();
+                    fail(failure);
+                });
+            }, failure -> {
+                sending = false;
+                if (!alive()) return;
+                renderComposer();
+                Ui.toast(this, failure.status == 0 ? "The server cannot be reached, so the desktop model cannot go on with this chat. The phone's model can."
+                        : failure.getMessage());
+            });
+            return;
+        }
+        boolean onPhone = toPhone();
+        if (onPhone) forPhone(body);
+        call(onPhone, "POST", "/api/chats/" + id + "/send", body, view -> {
             sending = false;
             if (token != epoch) return;
             if (editing < 0) files.clear();
@@ -1397,7 +1752,7 @@ public final class MainActivity extends Activity implements MessageView.Host {
                 renderComposer();
                 return;
             }
-            stick = true;
+            scroll.follow(false);
             applyView(view);
             refreshChats();
         }, failure -> {
@@ -1405,6 +1760,48 @@ public final class MainActivity extends Activity implements MessageView.Host {
             renderComposer();
             fail(failure);
         });
+    }
+
+    /** Whether the next message is answered by the model on the phone. */
+    boolean toPhone() {
+        return app.phone.target();
+    }
+
+    /**
+     * What the phone's model needs beside the message when the chat is one of the server's: the chat as it is
+     * shown here. (A chat kept on the phone is read from the phone's own storage.)
+     */
+    private void forPhone(JSONObject body) {
+        if (LocalStore.isLocal(chatId) || chat == null) return;
+        JSONArray history = new JSONArray();
+        for (Msg m : messages) history.put(m.json());
+        try {
+            body.put("chat", chat);
+            body.put("history", history);
+        } catch (JSONException ignored) {
+            // both are JSON already
+        }
+    }
+
+    /** Chooses which model answers from now on: the one on this phone, or the one on the server. */
+    void setTarget(boolean phone) {
+        if (phone == app.phone.target()) return;
+        if (live != null) {
+            Ui.toast(this, "Wait until the reply is done, or stop it.");
+            return;
+        }
+        app.phone.setTarget(phone);
+        phoneChanged();
+    }
+
+    /** Something about the phone's model changed: its state, its files, or which of the two models answers. */
+    void phoneChanged() {
+        if (!ready || !alive()) return;
+        renderStatus();
+        renderEffort();
+        renderTools();
+        renderComposer();
+        if (toolsSheet != null) toolsSheet.run();
     }
 
     /** Instructions for the open chat ({@code null}: back to the general ones). Creates the chat if it is new. */
@@ -1421,6 +1818,7 @@ public final class MainActivity extends Activity implements MessageView.Host {
             JSONArray saved = values == null ? null : values.optJSONArray("prompts");
             if (!alive()) return;
             autoCompact = values == null || values.optBoolean("compact", true);
+            if (values != null) app.phone.rememberInstructions(values.optString("system_prompt")); // they hold with no connection too
             JSONObject web = me.optJSONObject("web_search");
             webAvailable = web != null && web.optBoolean("available");
             webService = web == null ? "" : web.optString("service");
@@ -1458,12 +1856,24 @@ public final class MainActivity extends Activity implements MessageView.Host {
     @Override
     public void regenerate() {
         if (live != null || sending || chatId == null) return;
+        if (!toPhone() && needSignIn) {
+            Ui.toast(this, "Sign in to the server first (the model sheet has it), or let the model on this phone answer.");
+            return;
+        }
+        if (toPhone() && chat == null) return;
+        if (!toPhone() && LocalStore.isLocal(chatId)) {
+            Ui.toast(this, "This chat is kept on the phone. The phone's model can answer again; a new message moves the chat to the server.");
+            return;
+        }
         sending = true;
         int token = epoch;
-        call("POST", "/api/chats/" + chatId + "/send", Api.json("regenerate", true), view -> {
+        boolean onPhone = toPhone();
+        JSONObject again = Api.json("regenerate", true);
+        if (onPhone) forPhone(again);
+        call(onPhone, "POST", "/api/chats/" + chatId + "/send", again, view -> {
             sending = false;
             if (token != epoch) return;
-            stick = true;
+            scroll.follow(false);
             applyView(view);
         }, failure -> {
             sending = false;
@@ -1513,7 +1923,8 @@ public final class MainActivity extends Activity implements MessageView.Host {
     }
 
     private void renderEffort() {
-        effortView.setText("Thinking: " + effortLabel(currentEffort()) + "  ▾");
+        // the phone's model has thinking on or off (its template's switch), not the levels of the server's model
+        effortView.setText("Thinking: " + (toPhone() ? app.phone.thinking() ? "On" : "Off" : effortLabel(currentEffort())) + "  ▾");
     }
 
     /** The thinking levels to offer: "" (the model's default), what the model knows, and "none" (off). */
@@ -1576,6 +1987,20 @@ public final class MainActivity extends Activity implements MessageView.Host {
     }
 
     void renderTools() {
+        if (toPhone()) {
+            // the phone's model has its own few tools, chosen on the phone for every chat it answers in
+            int on = 0;
+            String one = "";
+            for (String[] tool : Phone.TOOLS) {
+                if ("off".equals(app.phone.toolMode(tool[0]))) continue;
+                on++;
+                one = "time".equals(tool[0]) ? "clock" : "desktop".equals(tool[0]) ? "desktop" : tool[0];
+            }
+            toolsView.setVisibility(View.VISIBLE);
+            toolsView.setText("Tools: " + (on == 0 ? "off" : on == 1 ? one : on + " on") + "  ▾");
+            toolsView.setTextColor(Ui.color(this, on == 0 ? R.color.muted : R.color.accent));
+            return;
+        }
         int on = 0;
         String one = "";
         for (int i = 0; i < sources.length(); i++) {
@@ -1685,9 +2110,10 @@ public final class MainActivity extends Activity implements MessageView.Host {
         if (l == null || chatId == null || l.askIndex != index) return;
         JSONObject asked = l.asking;
         boolean position = allow && Where.needed(asked);
+        boolean action = allow && PhoneActions.needed(asked); // something the phone's model has done on the phone itself
         l.asking = null; // one answer is enough: take the question away at once
         l.askIndex = -1;
-        if (position) l.running = asked; // "Finding where you are…" until the phone has said
+        if (position || action) l.running = asked; // "Finding where you are…" until the phone has said
         paintLive();
         String id = chatId;
         JSONObject body = Api.json("index", index, "allow", allow);
@@ -1697,7 +2123,8 @@ public final class MainActivity extends Activity implements MessageView.Host {
             // a boolean is always accepted
         }
         if (position) Where.fill(this, asked, body, () -> sendAnswer(id, body));
-        else sendAnswer(id, body);
+        else if (!action) sendAnswer(id, body);
+        else if (!PhoneActions.fill(this, app.phone, id, asked, body, () -> sendAnswer(id, body))) resync(); // it was done or dropped meanwhile
     }
 
     private void sendAnswer(String id, JSONObject body) {
@@ -1718,24 +2145,41 @@ public final class MainActivity extends Activity implements MessageView.Host {
     /**
      * A call that needs the phone's position and is allowed already ("Allow" in this chat): the position is
      * sent without a question. Only while the app is on the screen; otherwise it is sent when it is opened.
+     * The same for what the phone's model does on the phone with a tool set to "Allow": it is done from here,
+     * because another app is opened for it, and the reply itself gives each such call out only once.
      */
     private void supply(Live l, JSONObject asking) {
         String id = chatId;
         int index = asking.optInt("i", -1);
         String key = id + ":" + l.messageId + ":" + index;
-        if (id == null || !started || key.equals(supplying) || !Where.needed(asking)) return;
+        boolean action = PhoneActions.needed(asking);
+        if (id == null || !started || key.equals(supplying) || !action && !Where.needed(asking)) return;
         supplying = key;
         JSONObject body = Api.json("index", index, "allow", true);
-        Where.fill(this, asking, body, () -> sendAnswer(id, body));
+        if (action) PhoneActions.fill(this, app.phone, id, asking, body, () -> sendAnswer(id, body));
+        else Where.fill(this, asking, body, () -> sendAnswer(id, body));
     }
 
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        Where.permissionAnswered(requestCode);
+        if (!Where.permissionAnswered(requestCode)) PhoneActions.permissionAnswered(requestCode);
     }
 
     void effortMenu() {
+        if (toPhone()) {
+            boolean on = app.phone.thinking();
+            PopupMenu menu = new PopupMenu(this, effortView);
+            menu.getMenu().add(0, 0, 0, "Off" + (on ? "" : "  ✓"));
+            menu.getMenu().add(0, 1, 1, "On: the model thinks before it answers" + (on ? "  ✓" : ""));
+            menu.setOnMenuItemClickListener(item -> {
+                app.phone.setThinking(item.getItemId() == 1);
+                renderEffort();
+                return true;
+            });
+            menu.show();
+            return;
+        }
         List<String> values = effortValues();
         String current = currentEffort();
         if (!values.contains(current)) values.add(current);
@@ -1751,11 +2195,14 @@ public final class MainActivity extends Activity implements MessageView.Host {
     }
 
     private void renderContext() {
+        // each model has its own window: the meter is about the one that answers next, from its own last reply
+        boolean phone = toPhone();
         JSONObject stats = null;
         for (int i = messages.size() - 1; i >= 0 && stats == null; i--) {
-            if (messages.get(i).stats.optLong("prompt_tokens", 0) > 0) stats = messages.get(i).stats;
+            JSONObject s = messages.get(i).stats;
+            if (s.optLong("prompt_tokens", 0) > 0 && "phone".equals(s.optString("by")) == phone) stats = s;
         }
-        long total = status == null ? 0 : status.optLong("n_ctx", 0);
+        long total = phone ? app.phone.window : status == null ? 0 : status.optLong("n_ctx", 0);
         if (total == 0 && stats != null) total = stats.optLong("n_ctx", 0);
         if (compacting) {
             contextView.setText("Writing notes…");
@@ -1840,7 +2287,7 @@ public final class MainActivity extends Activity implements MessageView.Host {
 
     private void pollStatus() {
         ui.removeCallbacks(poller);
-        if (!started) return;
+        if (!started || needSignIn) return;
         // whether the model is answering someone is only asked while the model sheet shows it: asking counts as use
         api.get(modelSheet != null ? "/api/status?busy=1" : "/api/status", result -> {
             if (!alive()) return;
@@ -1875,39 +2322,79 @@ public final class MainActivity extends Activity implements MessageView.Host {
         renderStatus();
     }
 
-    private String stateText() {
-        if (!reachable) return "no connection";
+    /**
+     * The model's state in a few words. {@code alone}: for the top bar, where the words stand by themselves;
+     * otherwise they follow "Model: " in the list of chats.
+     */
+    private String stateText(boolean alone) {
+        if (toPhone()) return phoneText(alone);
+        if (needSignIn) return alone ? "Not signed in" : "not signed in";
+        if (!reachable) return alone ? "No connection" : "no connection";
         String state = state();
         if ("ready".equals(state)) {
             String mode = Api.str(status, "mode");
             long context = status.optLong("n_ctx", 0);
             String label = activeModel();
-            String name = mode != null ? mode : context > 0 ? Ui.shortCount(context) : "on";
-            if (label != null) name = mode != null ? label + " · " + mode : label;
+            String name = label != null ? (mode != null ? label + " · " + mode : label)
+                    : mode != null ? mode : context > 0 ? Ui.shortCount(context) + " context" : null;
+            if (name == null) return asleep() ? (alone ? "Model asleep" : "asleep") : alone ? "Model on" : "on";
             return asleep() ? name + " · asleep" : name;
         }
         if ("starting".equals(state)) {
             JSONObject job = status.optJSONObject("job");
             String label = job == null || models() == null ? null : Api.str(job, "label");
-            return label != null ? "→ " + label : "starting";
+            return (alone ? "Starting" : "starting") + (label != null ? " " + label : "") + "…";
         }
-        if ("loading".equals(state)) return "loading";
-        return status == null ? "…" : "off";
+        if ("loading".equals(state)) return alone ? "Loading…" : "loading…";
+        return status == null ? "…" : alone ? "Model off" : "off";
+    }
+
+    /** The phone's model in a few words, for the top bar and the list of chats. */
+    private String phoneText(boolean alone) {
+        Phone phone = app.phone;
+        PhoneModels.Entry model = phone.models.active();
+        if (!phone.available() || model == null) return alone ? "Phone: no model" : "phone, no model";
+        if (phone.loading != null) return alone ? "Phone: loading…" : "phone, loading…";
+        return (alone ? "Phone · " : "phone, ") + model.name + (phone.loaded() ? "" : alone ? " · not loaded" : ", not loaded");
+    }
+
+    /** Says to the phone's model what the server can do for it right now: its two tools that need the server. */
+    private void tellPhone() {
+        Phone phone = app.phone;
+        phone.serverReachable = serverKnown();
+        phone.desktopReady = phone.serverReachable && "ready".equals(state());
+        String name = activeModel();
+        phone.desktopName = name == null ? "" : name;
+        phone.webAvailable = webAvailable;
+        phone.webService = webService;
+        phone.locationExact = "exact".equals(locationDetail);
     }
 
     private void paintDots() {
         String state = state();
         int color = !reachable || status == null || "down".equals(state) || asleep() ? R.color.muted : "ready".equals(state) ? R.color.ok : R.color.warn;
+        if (toPhone()) color = app.phone.loading != null ? R.color.warn : app.phone.loaded() ? R.color.ok : R.color.muted;
+        else if (needSignIn) color = R.color.muted;
         chipDot.setBackground(Ui.round(this, Ui.color(this, color), 4));
         footDot.setBackground(Ui.round(this, Ui.color(this, color), 4));
     }
 
     private void renderStatus() {
+        tellPhone();
         paintDots();
-        chipText.setText(stateText());
-        footModel.setText("Model: " + stateText());
+        chipText.setText(stateText(true));
+        ((View) chipText.getParent()).setContentDescription("Model: " + stateText(false) + ". Start, switch or stop it.");
+        footModel.setText("Model: " + stateText(false));
         String state = state();
-        if (!reachable) {
+        if (toPhone()) {
+            PhoneModels.Entry model = app.phone.models.active();
+            emptySub.setText(!app.phone.available() ? LocalLlama.problem()
+                    : model == null ? "No model is on this phone yet."
+                    : model.name + " answers on this phone. " + (app.phone.loaded() ? "It is loaded." : "Your message loads it, which takes a moment.")
+                    + " Nothing leaves the phone unless a tool you allow asks your server.");
+        } else if (needSignIn) {
+            emptySub.setText("Not signed in to the server. The model on this phone works without it.");
+        } else if (!reachable) {
             emptySub.setText("The server cannot be reached right now.");
         } else if ("ready".equals(state)) {
             String mode = Api.str(status, "mode");
@@ -1921,6 +2408,16 @@ public final class MainActivity extends Activity implements MessageView.Host {
         } else {
             emptySub.setText(status == null ? "" : "The model is getting ready.");
         }
+        // the one place a model is started from is its sheet: here, and behind the state in the top bar
+        boolean startable = reachable && "down".equals(state) && status.optBoolean("control");
+        emptyStart.setText(models() != null ? "Start a model…" : "Start the model…");
+        if (toPhone()) {
+            startable = app.phone.available() && app.phone.models.active() == null;
+            emptyStart.setText("Get a model…");
+        } else if (needSignIn) {
+            startable = false;
+        }
+        emptyStart.setVisibility(startable ? View.VISIBLE : View.GONE);
         renderNotice();
         renderContext();
         paintLive();
@@ -1933,29 +2430,23 @@ public final class MainActivity extends Activity implements MessageView.Host {
         LinearLayout buttons = Ui.row(this);
         String state = state();
         JSONObject job = status == null ? null : status.optJSONObject("job");
+        // a model that is simply off has no notice: the top bar says so, and its sheet is where one is started
         if (editing >= 0) {
             text = "Editing an earlier message. Sending replaces it and everything after it."
                     + (editingFiles > 0 ? (editingFiles == 1 ? " Its attached file stays." : " Its " + editingFiles + " attached files stay.") : "");
             buttons.addView(noticeButton("Cancel", this::cancelEdit));
-        } else if ("down".equals(state)) {
-            boolean control = status.optBoolean("control");
-            JSONArray modes = status.optJSONArray("modes");
-            text = "The model is not running." + (control && modes != null && modes.length() > 0 ? " Start it:" : "");
-            for (int i = 0; control && modes != null && i < modes.length(); i++) {
-                String mode = modes.optString(i);
-                buttons.addView(noticeButton(mode, () -> startModel(mode)));
-            }
-            if (job != null && !job.optBoolean("running") && job.optInt("code", 0) != 0) {
-                buttons.addView(noticeButton("What went wrong?", () -> Sheets.model(this)));
-            }
+        } else if (needSignIn && !toPhone()) {
+            text = "Not signed in to the server, so the desktop model cannot answer. The model on this phone can.";
+            buttons.addView(noticeButton("Sign in", () -> openSetup(null)));
+            buttons.addView(noticeButton("Use the phone's model", () -> setTarget(true)));
+        } else if (toPhone()) {
+            text = null; // the server's model is not the one that answers: what it is doing is in its sheet
         } else if ("starting".equals(state) && job != null) {
             String label = models() == null ? null : Api.str(job, "label");
             text = label != null
-                    ? "Switching to " + label + ": " + switchPhase(job) + "… " + Ui.seconds(job.optDouble("age", 0))
+                    ? ("switch".equals(job.optString("action")) ? "Switching to " : "Starting ") + label + ": " + switchPhase(job) + "… " + Ui.seconds(job.optDouble("age", 0))
                     : "Starting the model (" + job.optString("mode") + ")… " + Ui.seconds(job.optDouble("age", 0));
-        } else if ("loading".equals(state)) {
-            text = "The model is loading…";
-        } else if ("ready".equals(state) && failedSwitch() != null) {
+        } else if (("ready".equals(state) || "down".equals(state)) && failedSwitch() != null) {
             JSONObject failed = failedSwitch();
             String back = Api.str(failed, "fell_back");
             text = failed.optString("error") + "." + (back != null ? " " + modelLabel(back) + " is running again." : "");
@@ -1997,16 +2488,20 @@ public final class MainActivity extends Activity implements MessageView.Host {
         }
     }
 
-    /** Switches to another model: the running one is stopped first, the server goes back to it if the new one fails. */
-    void switchModel(String id) {
+    /**
+     * Starts a model, in one of its modes or ({@code mode} null) in the mode it starts in by itself. The running
+     * one is stopped first; the server goes back to it if the new one fails.
+     */
+    void switchModel(String id, String mode) {
         boolean running = "ready".equals(state()) || "loading".equals(state());
-        String label = modelLabel(id);
-        Runnable go = () -> call("POST", "/api/model/switch", Api.json("model", id), result -> {
+        String what = modelLabel(id) + (mode != null ? " in " + mode + " mode" : "");
+        JSONObject body = mode != null ? Api.json("model", id, "mode", mode) : Api.json("model", id);
+        Runnable go = () -> call("POST", "/api/model/switch", body, result -> {
             setStatus(result);
             pollSoon();
         }, null);
         if (running) {
-            confirm("Switch to " + label + "? The model that runs now is stopped first, including anything it is answering right now on this phone or at the desk. Loading takes about half a minute to a minute.", "Switch", go);
+            confirm("Switch to " + what + "? The model that runs now is stopped first, including anything it is answering right now on this phone or at the desk. Loading takes about half a minute to a minute.", "Switch", go);
         } else {
             go.run();
         }

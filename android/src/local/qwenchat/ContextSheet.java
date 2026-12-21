@@ -127,7 +127,7 @@ final class ContextSheet {
     }
 
     static void show(MainActivity a) {
-        LinearLayout box = Sheets.sheet(a, "Context");
+        LinearLayout box = Sheets.sheet(a, "Context window");
         Dialog dialog = Sheets.dialog(box);
         LinearLayout body = Ui.column(a);
         box.addView(body, Ui.lp(Ui.MATCH, Ui.WRAP));
@@ -215,7 +215,7 @@ final class ContextSheet {
         card.setBackground(Ui.round(c, Ui.color(c, R.color.bg), 14, Ui.color(c, R.color.border)));
         card.setPadding(Ui.dp(c, 14), Ui.dp(c, 12), Ui.dp(c, 14), Ui.dp(c, 14));
         LinearLayout head = Ui.row(c);
-        TextView title = Ui.text(c, "Context window", 16.5f, R.color.text);
+        TextView title = Ui.text(c, "This chat", 16.5f, R.color.text);
         head.addView(title, Ui.lp(0, Ui.WRAP, 1));
         String percent = window <= 0 ? "" : used > 0 && used * 100 < window ? "under 1% used"
                 : Math.min(100, Math.round(100.0 * used / window)) + "% used";

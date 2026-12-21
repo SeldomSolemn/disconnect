@@ -31,9 +31,12 @@ final class MessageView extends LinearLayout {
     final Msg msg;
     String signature = "";
     private final Host host;
-    private TextView thinkHead, thinkBody, status, note;
-    private LinearLayout thinkWrap, actions, searchBox;
-    private String searchKey = "";
+    private TextView thinkHead, thinkBody, waiting, note;
+    private LinearLayout steps, thinkWrap, actions, searchBox;
+    // what the list of calls was last drawn from: it is only drawn again when one of these is another object
+    private JSONArray shownCalls;
+    private JSONObject shownRunning, shownAsking;
+    private int shownCount = -1, shownAsk = -1;
     private final java.util.Set<Integer> openCalls = new java.util.HashSet<>(); // calls whose request and output are shown
     private MarkdownView md;
     private boolean thinkOpen, rendered;
@@ -96,8 +99,14 @@ final class MessageView extends LinearLayout {
     // ---- the model's message ------------------------------------------------------------------
     private void buildAssistant() {
         Context c = getContext();
-        thinkHead = Ui.action(c, "");
-        thinkHead.setPadding(0, Ui.dp(c, 6), Ui.dp(c, 10), Ui.dp(c, 6));
+        // the steps of the reply in the order they happen: thoughts, tool calls and, while it is being written,
+        // what it waits for. A finished reply keeps the same lines, so nothing moves when it ends.
+        steps = Ui.column(c);
+        steps.setVisibility(GONE);
+        steps.setPadding(0, 0, 0, Ui.dp(c, 4));
+        addView(steps, new LayoutParams(Ui.MATCH, Ui.WRAP));
+
+        thinkHead = step(c, "", true);
         thinkHead.setVisibility(GONE);
         thinkHead.setOnClickListener(v -> {
             thinkOpen = !thinkOpen;
@@ -105,7 +114,8 @@ final class MessageView extends LinearLayout {
             thinkWrap.setVisibility(thinkOpen ? VISIBLE : GONE);
             paintThinkHead();
         });
-        addView(thinkHead, new LayoutParams(Ui.WRAP, Ui.WRAP));
+        steps.addView(thinkHead, new LayoutParams(Ui.WRAP, Ui.WRAP));
+        paintThinkHead();
 
         thinkWrap = Ui.row(c);
         thinkWrap.setVisibility(GONE);
@@ -116,19 +126,17 @@ final class MessageView extends LinearLayout {
         thinkBody.setPadding(Ui.dp(c, 12), Ui.dp(c, 2), 0, Ui.dp(c, 2));
         thinkWrap.addView(thinkBody, new LayoutParams(0, Ui.WRAP, 1));
         LayoutParams wrapParams = new LayoutParams(Ui.MATCH, Ui.WRAP);
-        wrapParams.bottomMargin = Ui.dp(c, 10);
-        addView(thinkWrap, wrapParams);
+        wrapParams.bottomMargin = Ui.dp(c, 6);
+        steps.addView(thinkWrap, wrapParams);
 
         searchBox = Ui.column(c);
         searchBox.setVisibility(GONE);
-        LayoutParams searchParams = new LayoutParams(Ui.MATCH, Ui.WRAP);
-        searchParams.bottomMargin = Ui.dp(c, 6);
-        addView(searchBox, searchParams);
+        steps.addView(searchBox, new LayoutParams(Ui.MATCH, Ui.WRAP));
 
-        status = Ui.text(c, "", 14.5f, R.color.muted);
-        status.setVisibility(GONE);
-        status.setPadding(0, Ui.dp(c, 4), 0, Ui.dp(c, 8));
-        addView(status, new LayoutParams(Ui.MATCH, Ui.WRAP));
+        // only while the reply is being written and nothing above says what is going on ("Starting…")
+        waiting = step(c, "", false);
+        waiting.setVisibility(GONE);
+        steps.addView(waiting, new LayoutParams(Ui.MATCH, Ui.WRAP));
 
         md = new MarkdownView(c);
         addView(md, new LayoutParams(Ui.MATCH, Ui.WRAP));
@@ -142,6 +150,27 @@ final class MessageView extends LinearLayout {
 
         actions = Ui.row(c);
         addView(actions, new LayoutParams(Ui.MATCH, Ui.WRAP));
+    }
+
+    /**
+     * One line among the steps of a reply: the thoughts, a tool call, what the reply waits for. They all look
+     * alike, so a line that turns into another ("Searching…" into "Searched…") stays where it is.
+     */
+    private static TextView step(Context c, CharSequence text, boolean opens) {
+        TextView line = Ui.text(c, text, 13.5f, R.color.muted);
+        line.setPadding(0, Ui.dp(c, 5), Ui.dp(c, 10), Ui.dp(c, 5));
+        if (opens) {
+            line.setBackground(Ui.ripple(c, null, 8));
+            line.setClickable(true);
+            line.setFocusable(true);
+        }
+        return line;
+    }
+
+    /** The steps take no room in a reply that has none. */
+    private void tidy() {
+        boolean any = thinkHead.getVisibility() == VISIBLE || searchBox.getVisibility() == VISIBLE || waiting.getVisibility() == VISIBLE;
+        steps.setVisibility(any ? VISIBLE : GONE);
     }
 
     boolean thoughtsOpen() {
@@ -169,10 +198,14 @@ final class MessageView extends LinearLayout {
 
     void showSearches(JSONArray searches, JSONObject running, JSONObject asking, int askIndex, String service) {
         if (searchBox == null) return;
-        String key = searches.length() + ":" + searches.toString().hashCode() + ":" + (running == null ? "" : running.optString("q"))
-                + ":" + askIndex + ":" + (asking == null ? "" : asking.optString("q")) + ":" + openCalls;
-        if (key.equals(searchKey)) return;
-        searchKey = key;
+        // asked for with every piece of the reply: a list that is given again as the same objects is drawn already
+        if (searches == shownCalls && searches.length() == shownCount && running == shownRunning && asking == shownAsking
+                && askIndex == shownAsk) return;
+        shownCalls = searches;
+        shownCount = searches.length();
+        shownRunning = running;
+        shownAsking = asking;
+        shownAsk = askIndex;
         Context c = getContext();
         searchBox.removeAllViews();
         for (int i = 0; i < searches.length(); i++) {
@@ -194,6 +227,16 @@ final class MessageView extends LinearLayout {
                 text = error == null ? "Read the skill “" + query + "”" : "Skill not read: " + error;
             } else if ("location".equals(kind)) {
                 text = error == null ? "Told the model where you are" : "Location not given: " + error;
+            } else if ("desktop".equals(kind)) {
+                // the phone's model put a question to the model on the server
+                text = error == null ? "Asked " + label + ": " + query : "Not answered by " + label + ": " + error;
+                more = out != null || detail != null;
+            } else if ("time".equals(kind)) {
+                text = error == null ? "Read the phone's clock" : "Clock not read: " + error;
+            } else if ("action".equals(kind)) {
+                // done on the phone for the phone's model: the label says what, as it was shown before it was done
+                text = error == null ? label : "Not done: " + label + " · " + error;
+                more = out != null;
             } else {
                 text = error == null ? "Used " + label : out != null ? "Used " + label + ": " + error : label + " not used: " + error;
             }
@@ -201,39 +244,40 @@ final class MessageView extends LinearLayout {
             boolean open = more && openCalls.contains(index);
             TextView line;
             if (more || "web".equals(kind) && error == null && count > 0) {
-                line = Ui.action(c, text + ("web".equals(kind) ? "" : open ? "  ▴" : "  ▾"));
-                line.setPadding(0, Ui.dp(c, 5), Ui.dp(c, 10), Ui.dp(c, 5));
+                line = step(c, text + ("web".equals(kind) ? "" : open ? "  ▴" : "  ▾"), true);
                 if ("web".equals(kind)) {
                     line.setOnClickListener(v -> sources(v, results));
                 } else {
                     line.setOnClickListener(v -> {
                         if (!openCalls.remove(index)) openCalls.add(index);
+                        shownCalls = null; // the same calls, drawn again with this one opened or closed
                         showSearches(searches, running, asking, askIndex, service);
                     });
                 }
             } else {
-                line = Ui.text(c, text, 13.5f, R.color.muted);
-                line.setPadding(0, Ui.dp(c, 5), 0, Ui.dp(c, 5));
+                line = step(c, text, false);
             }
             Ui.singleLine(line);
             searchBox.addView(line, new LayoutParams(Ui.WRAP, Ui.WRAP));
             if (open) {
-                if (detail != null) searchBox.addView(block(c, "code".equals(kind) ? "The script" : "What was passed", detail, 0));
-                if (out != null) searchBox.addView(block(c, "location".equals(kind) ? "What the model was told" : "What came back", out, 0));
+                if (detail != null) searchBox.addView(block(c, "code".equals(kind) ? "The script" : "desktop".equals(kind) ? "The question" : "What was passed", detail, 0));
+                if (out != null) searchBox.addView(block(c, "location".equals(kind) || "action".equals(kind) ? "What the model was told" : "What came back", out, 0));
             }
         }
         if (running != null) {
             String kind = running.optString("kind", "web"), label = running.optString("label"), query = running.optString("q");
             String text = "web".equals(kind) ? "Searching the web: “" + query + "”…" : "code".equals(kind) ? "Running " + label + ": " + query + "…"
                     : "skill".equals(kind) ? "Reading the skill “" + query + "”…"
+                    : "desktop".equals(kind) ? "Asking " + label + "…"
+                    : "action".equals(kind) ? label + "…"
                     : "location".equals(kind) ? "Finding where you are…" : "Using " + label + "…";
-            TextView line = Ui.text(c, text, 13.5f, R.color.muted);
+            TextView line = step(c, text, false);
             Ui.singleLine(line);
-            line.setPadding(0, Ui.dp(c, 5), 0, Ui.dp(c, 5));
             searchBox.addView(line, new LayoutParams(Ui.WRAP, Ui.WRAP));
         }
         if (asking != null) searchBox.addView(question(asking, askIndex, service), new LayoutParams(Ui.MATCH, Ui.WRAP));
         searchBox.setVisibility(searchBox.getChildCount() == 0 ? GONE : VISIBLE);
+        tidy();
     }
 
     /** A piece of code, arguments or output, as written. {@code lines}: how many to show before "Show all" (0: all). */
@@ -277,9 +321,17 @@ final class MessageView extends LinearLayout {
         String head = "web".equals(kind) ? "The model wants to search the web for:"
                 : "code".equals(kind) ? "The model wants to run this " + label + " script:"
                 : "location".equals(kind) ? "The model wants to know where you are."
+                : "desktop".equals(kind) ? "The model on this phone wants to ask " + label + ":"
+                : "action".equals(kind) ? "The model on this phone wants to do this:"
                 : "The model wants to use " + label + (detail == null ? "." : " with:");
         card.addView(Ui.text(c, head, 13.5f, R.color.muted));
-        if ("web".equals(kind)) {
+        if ("action".equals(kind)) {
+            // exactly what would be done: the time, the place, the number, the words of the message
+            TextView what = Ui.text(c, label, 16, R.color.text);
+            what.setPadding(0, Ui.dp(c, 4), 0, Ui.dp(c, 4));
+            what.setTextIsSelectable(true);
+            card.addView(what);
+        } else if ("web".equals(kind)) {
             TextView what = Ui.text(c, query, 16, R.color.text);
             what.setPadding(0, Ui.dp(c, 4), 0, Ui.dp(c, 4));
             what.setTextIsSelectable(true);
@@ -294,7 +346,7 @@ final class MessageView extends LinearLayout {
         LinearLayout buttons = Ui.row(c);
         buttons.setPadding(0, Ui.dp(c, 10), 0, 0);
         TextView allow = Ui.button(c, "code".equals(kind) ? "Run it" : "Allow", Ui.PRIMARY);
-        TextView always = Ui.button(c, "web".equals(kind) || "code".equals(kind) || "location".equals(kind) ? "Always in this chat" : "Always for this tool, in this chat", Ui.PLAIN);
+        TextView always = Ui.button(c, "web".equals(kind) || "code".equals(kind) || "location".equals(kind) || "desktop".equals(kind) || "time".equals(kind) || "action".equals(kind) ? "Always in this chat" : "Always for this tool, in this chat", Ui.PLAIN);
         TextView deny = Ui.button(c, "Don't allow", Ui.PLAIN);
         allow.setOnClickListener(v -> host.answerSearch(index, true, false));
         always.setOnClickListener(v -> host.answerSearch(index, true, true));
@@ -306,7 +358,8 @@ final class MessageView extends LinearLayout {
         card.addView(buttons);
         LayoutParams below = new LayoutParams(Ui.WRAP, Ui.WRAP);
         below.topMargin = Ui.dp(c, 8);
-        card.addView(always, below);
+        // a call or a message to somebody is asked about every time: there is no "always" to choose
+        if (!asking.optBoolean("once")) card.addView(always, below);
         LinearLayout wrap = Ui.column(c);
         wrap.setPadding(0, Ui.dp(c, 4), 0, Ui.dp(c, 4));
         wrap.addView(card, new LayoutParams(Ui.MATCH, Ui.WRAP));
@@ -353,13 +406,14 @@ final class MessageView extends LinearLayout {
             rendered = true;
         }
         thoughts = msg.reasoning;
-        if (thinkOpen) thinkBody.setText(msg.reasoning);
+        if (thinkOpen && !msg.reasoning.contentEquals(thinkBody.getText())) thinkBody.setText(msg.reasoning);
         showSearches(msg.searches, null);
-        status.setVisibility(GONE);
+        waiting.setVisibility(GONE);
         thinkHead.setVisibility(msg.reasoning.isEmpty() ? GONE : VISIBLE);
         double thinkSeconds = msg.stats.optDouble("think_s", 0);
         thinkLabel = thinkSeconds > 0 ? "Thought for " + Ui.seconds(thinkSeconds) : "Thoughts";
         paintThinkHead();
+        tidy();
 
         String text = null;
         int tone = R.color.muted;
@@ -396,10 +450,14 @@ final class MessageView extends LinearLayout {
             actions.addView(redo);
         }
         StringBuilder bits = new StringBuilder();
+        if ("phone".equals(msg.stats.optString("by"))) { // written by the model on the phone, not by the server's
+            String model = msg.stats.optString("model");
+            bits.append(model.isEmpty() ? "On this phone" : model + " on this phone");
+        }
         double speed = msg.stats.optDouble("tok_s", 0);
         long tokens = msg.stats.optLong("completion_tokens", 0);
         double total = msg.stats.optDouble("total_s", 0);
-        if (speed > 0) bits.append(Math.round(speed)).append(" tok/s");
+        if (speed > 0) bits.append(bits.length() > 0 ? " · " : "").append(speed < 10 ? String.valueOf(Math.round(speed * 10) / 10.0) : String.valueOf(Math.round(speed))).append(" tok/s");
         if (tokens > 0) bits.append(bits.length() > 0 ? " · " : "").append(Ui.count(tokens)).append(" tokens");
         if (total > 0) bits.append(bits.length() > 0 ? " · " : "").append(Ui.seconds(total));
         if (bits.length() > 0) {
@@ -427,14 +485,28 @@ final class MessageView extends LinearLayout {
         if (thinkOpen) thinkBody.append(delta);
     }
 
-    /** {@code think}: the label of the thoughts toggle, or null to hide it. {@code text}: the waiting line, or "". */
+    /**
+     * {@code think}: the label of the thoughts toggle, or null to hide it. {@code text}: what the reply waits for,
+     * or "" when a line above (thinking, a call being made) or the answer itself already shows that it is going on.
+     */
     void liveLabels(String think, String text) {
         thinkHead.setVisibility(think == null ? GONE : VISIBLE);
         if (think != null && !think.equals(thinkLabel)) {
             thinkLabel = think;
             paintThinkHead();
         }
-        status.setVisibility(text.isEmpty() ? GONE : VISIBLE);
-        if (!text.contentEquals(status.getText())) status.setText(text);
+        waiting.setVisibility(text.isEmpty() ? GONE : VISIBLE);
+        if (!text.contentEquals(waiting.getText())) waiting.setText(text);
+        tidy();
+    }
+
+    /**
+     * The reply that was being written here has ended: the view stays and takes the finished reply's
+     * signature, so the conversation is not built again under the reader. False when this view shows something else.
+     */
+    boolean ended(Msg message, String finished) {
+        if (message != msg || !"live".equals(signature)) return false;
+        signature = finished;
+        return true;
     }
 }

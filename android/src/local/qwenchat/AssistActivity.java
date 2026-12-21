@@ -50,8 +50,8 @@ import java.util.Map;
  * something in it stays at the edge of the screen and can be brought back.
  */
 public final class AssistActivity extends Activity implements MessageView.Host {
-    /** A scroll view that stops growing at a share of the screen, so the panel never covers all of it. */
-    private static final class Capped extends ScrollView {
+    /** The conversation's scroll view as in the app, stopping at a share of the screen so the panel never covers all of it. */
+    private static final class Capped extends MainActivity.ChatScroll {
         Capped(Context c) {
             super(c);
         }
@@ -77,7 +77,7 @@ public final class AssistActivity extends Activity implements MessageView.Host {
     private final List<Msg> messages = new ArrayList<>();
     private final Map<Long, MessageView> views = new HashMap<>();
     private MainActivity.Live live;
-    private boolean sending, stick = true, renderQueued, alive, meLoaded, webAvailable;
+    private boolean sending, renderQueued, alive, meLoaded, webAvailable;
     private String webService = "";
     /** Set by tapping the web chip: overrides what the words of the message say. Cleared after each send. */
     private Boolean webChoice;
@@ -263,7 +263,6 @@ public final class AssistActivity extends Activity implements MessageView.Host {
         card.addView(top, Ui.lp(Ui.MATCH, Ui.WRAP));
 
         scroll = new Capped(this);
-        scroll.setOnScrollChangeListener((v, x, y, oldX, oldY) -> stick = !scroll.canScrollVertically(1));
         list = Ui.column(this);
         list.setPadding(dp(16), dp(2), dp(16), dp(8));
         scroll.addView(list, new ScrollView.LayoutParams(Ui.MATCH, Ui.WRAP));
@@ -495,7 +494,7 @@ public final class AssistActivity extends Activity implements MessageView.Host {
         bubbled = false;
         quoted = null;
         effort = prefs.assistEffort();
-        stick = true;
+        scroll.follow(false);
         messages.clear();
         views.clear();
         input.setText("");
@@ -675,7 +674,7 @@ public final class AssistActivity extends Activity implements MessageView.Host {
             webChoice = null;
             quoted = null;
             input.setText("");
-            stick = true;
+            scroll.follow(false);
             applyView(view);
         }, this::fail);
     }
@@ -695,7 +694,7 @@ public final class AssistActivity extends Activity implements MessageView.Host {
         sending = true;
         call("POST", "/api/chats/" + chatId + "/send", Api.json("regenerate", true), view -> {
             sending = false;
-            stick = true;
+            scroll.follow(false);
             applyView(view);
         }, this::fail);
     }
@@ -834,7 +833,7 @@ public final class AssistActivity extends Activity implements MessageView.Host {
                 l.asking = asking ? event : null;
                 l.askIndex = asking ? event.optInt("i", -1) : -1;
                 if (asking) {
-                    stick = true;
+                    scroll.follow(false);
                     hideKeyboard(); // room for the question and its buttons
                 }
                 if (!running && !asking && !need) l.searches = MainActivity.withCall(l, event);
@@ -873,7 +872,6 @@ public final class AssistActivity extends Activity implements MessageView.Host {
             renderQueued = false;
             if (live == null || live.view == null) return;
             live.view.liveContent(live.content.toString());
-            toEnd();
         }, 90);
     }
 
@@ -882,18 +880,15 @@ public final class AssistActivity extends Activity implements MessageView.Host {
         if (l == null || l.view == null) return;
         l.view.showSearches(l.searches, l.running, l.asking, l.askIndex, webService);
         String think = l.reasoning.length() == 0 ? null : l.content.length() > 0 || l.asking != null ? "Thoughts" : "Thinking…";
+        // what the reply waits for gets a line of its own only when nothing else shows that it is going on
         String text = "";
         if (l.running == null && l.asking == null && l.content.length() == 0) {
             if ("compacting".equals(l.phase)) text = "Making room…";
-            else if (l.searches.length() > 0 && !"thinking".equals(l.phase)) text = "Reading the results…";
+            else if ("Thinking…".equals(think)) text = "";
+            else if (l.searches.length() > 0) text = "Reading the results…";
             else if (l.reasoning.length() == 0) text = "waking".equals(l.phase) ? "Waking the model…" : "switching".equals(l.phase) ? "Switching the model…" : "prompt".equals(l.phase) ? "Reading…" : "Starting…";
         }
         l.view.liveLabels(think, text);
-        toEnd();
-    }
-
-    private void toEnd() {
-        if (stick) scroll.post(() -> scroll.scrollTo(0, list.getHeight()));
     }
 
     private View bubble(Msg m) {
@@ -921,7 +916,9 @@ public final class AssistActivity extends Activity implements MessageView.Host {
             boolean isLive = live != null && m.id == live.messageId;
             String signature = isLive ? "live" : m.signature();
             MessageView view = views.get(m.id);
-            if (view == null || !signature.equals(view.signature)) {
+            // the reply that was being written has ended: its view goes on as the finished one, so nothing jumps
+            boolean kept = view != null && !isLive && view.ended(m, signature);
+            if (!kept && (view == null || !signature.equals(view.signature))) {
                 boolean open = view != null && view.thoughtsOpen();
                 view = new MessageView(this, m, this);
                 view.signature = signature;
@@ -941,6 +938,5 @@ public final class AssistActivity extends Activity implements MessageView.Host {
         card.setVisibility(messages.isEmpty() ? View.GONE : View.VISIBLE);
         paintLive();
         renderComposer();
-        toEnd();
     }
 }

@@ -100,13 +100,20 @@ final class Commands {
                 if (m == null) continue;
                 String id = m.optString("id"), label = m.optString("label", id);
                 if (id.toLowerCase(Locale.ROOT).startsWith(arg) || label.toLowerCase(Locale.ROOT).startsWith(arg)) {
-                    out.add(new Item("/model " + id, "Switch to " + label, () -> run(a, "/model " + id)));
+                    // it starts in its usual mode: that mode's graphics memory is what choosing it takes
+                    String usual = Api.str(m, "default_mode");
+                    out.add(new Item("/model " + id, with("Switch to " + label, Sheets.needs(m, usual == null ? "" : usual)),
+                            () -> run(a, "/model " + id)));
                 }
             }
             JSONArray modes = a.status == null ? null : a.status.optJSONArray("modes");
             for (int i = 0; modes != null && i < modes.length(); i++) {
-                String mode = modes.optString(i);
-                if (mode.startsWith(arg)) out.add(new Item("/model " + mode, Sheets.modeInfo(mode), () -> run(a, "/model " + mode)));
+                String mode = modes.optString(i), info = Sheets.modeInfo(mode);
+                JSONObject model = modeOwner(a, mode);
+                // said with the model the mode belongs to, when there are several models
+                String owner = model == null || a.models() == null ? null : model.optString("label", model.optString("id"));
+                String what = owner == null ? info : owner + " in " + mode + " mode" + (info.isEmpty() ? "" : ": " + info);
+                if (mode.startsWith(arg)) out.add(new Item("/model " + mode, with(what, Sheets.needs(model, mode)), () -> run(a, "/model " + mode)));
             }
             if ("off".startsWith(arg)) out.add(new Item("/model off", "Stop the model", () -> run(a, "/model off")));
         } else if ("think".equals(name)) {
@@ -226,6 +233,25 @@ final class Commands {
         return true;
     }
 
+    /** The model a mode starts (the first that has it, as the server chooses), or null when the server names none. */
+    private static JSONObject modeOwner(MainActivity a, String mode) {
+        JSONArray models = a.status == null ? null : a.status.optJSONArray("models");
+        for (int i = 0; models != null && i < models.length(); i++) {
+            JSONObject m = models.optJSONObject(i);
+            JSONArray own = m == null ? null : m.optJSONArray("modes");
+            for (int k = 0; own != null && k < own.length(); k++) {
+                if (mode.equals(own.optString(k))) return m;
+            }
+        }
+        return null;
+    }
+
+    /** What a suggestion says, with the graphics memory the choice takes when the server gives a figure. */
+    private static String with(String what, long needs) {
+        String cost = Sheets.cost(needs);
+        return cost.isEmpty() ? what : what.isEmpty() ? cost : what + " · " + cost;
+    }
+
     private static void model(MainActivity a, String arg) {
         if (arg.isEmpty()) {
             Sheets.model(a);
@@ -250,7 +276,7 @@ final class Commands {
             String id = m.optString("id"), label = m.optString("label", id).toLowerCase(Locale.ROOT);
             if (arg.equals(id.toLowerCase(Locale.ROOT)) || arg.equals(label) || arg.equals(label.replace(" ", ""))) {
                 if (id.equals(Api.str(a.status, "model")) && "ready".equals(a.state())) Ui.toast(a, m.optString("label", id) + " is already running.");
-                else a.switchModel(id);
+                else a.switchModel(id, null);
                 return;
             }
         }

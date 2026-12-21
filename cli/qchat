@@ -355,7 +355,16 @@ def show_status(server):
         line = "The model is loading" if state == "loading" else "The model is not running"
     print(line + ".")
     if st.get("vram"):
-        print(f"Graphics memory: {st['vram']['used']:,} of {st['vram']['total']:,} MiB used.")
+        held = st["vram"].get("model")
+        print(f"Graphics memory: {st['vram']['used']:,} of {st['vram']['total']:,} MiB used"
+              + (f", {held:,} of it by the model." if held else "."))
+    for m in st.get("models") or []:
+        sizes = m.get("vram") or {}
+        parts = [f"{mode} {sizes[mode]:,}" for mode in m.get("modes") or [] if sizes.get(mode)]
+        if sizes.get("") and not m.get("modes"):
+            parts = [f"{sizes['']:,}"]
+        if parts:
+            print(f"{m.get('label') or 'The model'} takes about: " + " · ".join(parts) + " MiB of graphics memory.")
     if st.get("control"):
         print("Modes: " + ", ".join(st.get("modes") or []) + "   (qchat model MODE | qchat model off)")
     return st

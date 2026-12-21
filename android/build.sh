@@ -1,12 +1,22 @@
 #!/usr/bin/env bash
 # Builds and signs the Android app without Gradle: aapt2 -> javac -> d8 -> zipalign -> apksigner.
 #   ./build.sh            -> build/qwen-chat-<version>.apk   (intermediate files: build/work)
+#   ./build.sh --native   build the libraries of the on-device model first (build-native.sh), then the app
+# The app runs a model on the phone itself with llama.cpp. Its libraries (build/native/lib/arm64-v8a/*.so) go
+# into the APK when they have been built; without them the app is built all the same, and says on the phone
+# that this build has no on-device model. No model file is ever put in the APK.
 # Needs the Java compiler and Android SDK named in env.sh. The signing key is created on the first
 # build in QWEN_CHAT_KEYDIR (default ~/.config/qwen-chat/android) and kept outside the repo; every later version must be signed with the same key or Android
 # refuses to install it over the old one.
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 source ./env.sh
+for arg in "$@"; do
+  case "$arg" in
+    --native) ./build-native.sh ;;
+    *) echo "unknown option $arg"; exit 2 ;;
+  esac
+done
 [ -x "$JAVA_HOME/bin/javac" ] || { echo "No Java compiler: set JAVA_HOME to a JDK 17 or newer"; exit 1; }
 [ -f "$PLATFORM_JAR" ] && [ -x "$BUILD_TOOLS/aapt2" ] || { echo "Android SDK parts are missing under $ANDROID_SDK_ROOT"; exit 1; }
 (cd libs && sha256sum -c --quiet SHA256SUMS) || { echo "A library in libs/ does not match its recorded checksum."; exit 1; }
@@ -54,9 +64,27 @@ python3 check-api.py "$OUT/dex/classes.dex" "$ANDROID_SDK_ROOT/platforms/android
 mkdir -p "$OUT/libres"
 for jar in libs/*.jar; do unzip -q -o "$jar" -x 'META-INF/*' '*.class' -d "$OUT/libres" 2>/dev/null || true; done
 (cd "$OUT/libres" && find . -type f | sed 's|^\./||' | sort > ../libres.txt && [ ! -s ../libres.txt ] || zip -q -X ../unsigned.apk -@ < ../libres.txt)
-zipalign -f -p 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
+# the on-device model's libraries: stored, not compressed (zip -0), so that zipalign can put each on a page
+# boundary and Android can map them from the APK as they are
+NATIVE_LIB=$DIST/native/lib
+NATIVE_NOTE="without the on-device model: run ./build-native.sh first, or ./build.sh --native"
+if ls "$NATIVE_LIB"/arm64-v8a/*.so >/dev/null 2>&1; then
+  mkdir -p "$OUT/native/lib/arm64-v8a"
+  cp "$NATIVE_LIB"/arm64-v8a/*.so "$OUT/native/lib/arm64-v8a/"
+  (cd "$OUT/native" && zip -q -X -0 ../unsigned.apk lib/arm64-v8a/*.so)
+  NATIVE_NOTE="with $(ls "$NATIVE_LIB"/arm64-v8a/*.so | wc -l) native libraries for arm64-v8a, llama.cpp $(cut -c1-9 "$NATIVE_LIB/llama.cpp.commit" 2>/dev/null || echo unknown)"
+fi
+# 16 KB pages (Android 15 and later); build tools that do not know -P align to 4 KB as before
+PAGES=(-P 16)
+zipalign -f "${PAGES[@]}" 4 "$OUT/unsigned.apk" "$OUT/aligned.apk" 2>/dev/null || {
+  PAGES=(-p)
+  zipalign -f "${PAGES[@]}" 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
+}
 APK="$DIST/qwen-chat-$NAME$SUFFIX.apk"
 apksigner sign --ks "$KS" --ks-pass "file:$KSPASS" --ks-key-alias app --out "$APK" "$OUT/aligned.apk"
 apksigner verify "$APK"
+zipalign -c "${PAGES[@]}" 4 "$APK" >/dev/null || { echo "the signed APK is not aligned"; exit 1; }
+COMPRESSED="$(unzip -v "$APK" 'lib/*.so' 2>/dev/null | grep '\.so$' | grep -v ' Stored ' || true)"
+[ -z "$COMPRESSED" ] || { echo "a native library in the APK is compressed:"; echo "$COMPRESSED"; exit 1; }
 rm -f "$APK.idsig"
-echo "built $APK ($(du -h "$APK" | cut -f1), version $NAME, code $CODE)"
+echo "built $APK ($(du -h "$APK" | cut -f1), $(stat -c %s "$APK") bytes, version $NAME, code $CODE, $NATIVE_NOTE)"

@@ -42,6 +42,14 @@ final class Msg {
         return m;
     }
 
+    /** The message as the server gives it, for the model on the phone to read the chat from. */
+    JSONObject json() {
+        JSONArray files = new JSONArray();
+        for (int i = 0; i < fileNames.length; i++) files.put(Api.json("name", fileNames[i], "chars", fileChars[i]));
+        return Api.json("id", id, "role", role, "content", content, "reasoning", reasoning, "status", status, "error", error,
+                "stats", stats, "searches", searches, "attachments", files);
+    }
+
     boolean isUser() {
         return "user".equals(role);
     }

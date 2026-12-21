@@ -1,4 +1,4 @@
-"""Command line: serve | set-password | sessions | sign-out-all | config"""
+"""Command line: serve | set-password | sessions | sign-out-all | config | phone-models"""
 
 import argparse
 import getpass
@@ -20,6 +20,7 @@ def main(argv=None):
     sub.add_parser("sessions", help="list the browsers that are signed in")
     sub.add_parser("sign-out-all", help="sign every browser out")
     sub.add_parser("config", help="print the settings in effect")
+    sub.add_parser("phone-models", help="list the model files offered to phones, and how to add the first one")
     args = parser.parse_args(argv)
     cfg = config.load()
 
@@ -31,6 +32,11 @@ def main(argv=None):
     if args.command == "config":
         print(json.dumps(cfg, indent=2))
         print(f"config file: {config.config_path()}")
+        return 0
+
+    if args.command == "phone-models":
+        from .phone import describe
+        print(describe(cfg))
         return 0
 
     store = Store(cfg["data_dir"])

@@ -113,6 +113,19 @@ def nearest_256(r, g, b):
     return 232 + grey
 
 
+def vram_lines(st):
+    """One line for each model: what it takes of the graphics memory in each mode, as the server estimates it."""
+    lines = []
+    for m in st.get("models") or []:
+        sizes = m.get("vram") or {}
+        parts = [f"{mode} {sizes[mode]:,}" for mode in m.get("modes") or [] if sizes.get(mode)]
+        if sizes.get("") and not m.get("modes"):
+            parts = [f"{sizes['']:,}"]
+        if parts:
+            lines.append((m.get("label") or "The model") + ": " + " · ".join(parts) + " MiB")
+    return lines
+
+
 class Look:
     """The colours, as curses attributes, and the words of the theme."""
 
@@ -414,6 +427,7 @@ class Tui:
         self.step = None  # what is going on right now: [words, since when, tokens so far]
         self.sel, self.dragging, self.flash = None, False, ("", 0.0)  # text marked with the mouse; a word shown for a moment  # the block picked with Tab; what each call of the reply was asked with
         self.writing, self.asking, self.reply, self.started = False, None, None, 0.0
+        self.said = 0  # how much of the reply's answer has arrived, to take back what turns out to be a step
         self.pasting, self.quit = False, False
 
     # ---- threads ---------------------------------------------------------------------------
@@ -489,7 +503,7 @@ class Tui:
         elif what == "view":
             self.open_view(data)
         elif what == "over":
-            self.writing, self.asking, self.step = False, None, None
+            self.writing, self.asking, self.step, self.said = False, None, None, 0
             self.refresh_ctx()
             if self.reply:
                 self.reply.live = False
@@ -539,7 +553,18 @@ class Tui:
                     r.think_s = r.wrote_at - self.started
             r.text += event.get("d", "")
             r.text_n += 1
+            self.said += len(event.get("d", ""))
             self.doing("Writing", 1)
+        elif kind == "answer":
+            # a line the model wrote before a tool call was a step, not the answer: the answer is now what
+            # this event gives, and the line comes again as thinking
+            keep = len(event.get("d") or "")
+            drop, self.said = max(0, self.said - keep), keep
+            if r is not None and drop:
+                r.text = r.text[:max(0, len(r.text) - drop)]
+                if not r.text.strip():
+                    r.text, r.wrote_at, r.think_s = "", None, 0.0
+                    r.think_n, r.text_n = r.think_n + r.text_n, 0
         elif kind == "phase":
             words = {"waking": "Waking the model", "switching": "Waiting for the model switch", "prompt": "Reading the conversation", "compacting": "Making notes of the older part"}.get(event.get("v"))
             if words:
@@ -561,6 +586,7 @@ class Tui:
             if event.get("error"):
                 self.note(event["error"], "warn")
             self.reply = None
+            self.said = 0
 
     def call(self, event):
         state, describe = event.get("state"), self.q.describe(event)
@@ -804,9 +830,12 @@ class Tui:
                     listing = "\n\nModels: " + ", ".join(
                         (f"**{m.get('label')}**" if m.get("id") == st.get("model") else m.get("label", "")) + f" (`{m.get('id')}`)"
                         for m in models) + " · `/model NAME`"
+                costs = vram_lines(st)
                 self.inbox.put(("note", f"Model: **{self.model_text(st)}**"
                                 + (f" · graphics memory {vram['used']:,} of {vram['total']:,} MiB" if vram else "")
+                                + (f", {vram['model']:,} of it held by the model" if vram.get("model") else "")
                                 + listing
+                                + ("\n\nGraphics memory each takes (estimated): " + "; ".join(costs) if costs else "")
                                 + ("\n\nModes: " + ", ".join(st.get("modes") or []) + " · `/model MODE`, `/model off`" if st.get("control") else "")))
             self.bg(run)
         elif name == "delete":

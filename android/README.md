@@ -6,9 +6,19 @@ is locked, thinking levels, and start / switch / stop of the model. No browser i
 - Plain Java against the Android platform. The only library is commonmark-java (Markdown parsing,
   three jars in `libs/`, checksums in `libs/SHA256SUMS`). No AndroidX, no Google services, no Gradle.
 - Permissions: internet, what Android needs for the "reply is done" notification (notifications,
-  foreground service), and "display over other apps" for the optional bubble of the assistant
-  panel, which does nothing until you allow it in Android's settings. No analytics, no crash
-  reporting, no push service, nothing in backups.
+  foreground service), "keep the processor awake" for the time a model file is downloaded or the
+  model on the phone writes a reply, and "display over other apps" for the optional bubble of the
+  assistant panel, which does nothing until you allow it in Android's settings. For what the model
+  on the phone can do on the phone: setting alarms and timers, seeing whether the phone is on Wi-Fi, on the
+  mobile network or offline, and five that Android asks you about the first time they are needed, namely
+  reading contacts, reading the calendar, the approximate location (for the weather where you are), placing
+  calls and sending text messages. No analytics, no crash reporting, no push service, nothing in backups.
+  The app connects to your server. The one other place it connects to on its own is open-meteo.com, a free
+  weather service without accounts, when the model on the phone looks up the weather and you allow it: the
+  place asked about is sent, or the phone's position rounded to about a kilometre, and nothing else.
+- A model can run on the phone itself (llama.cpp, compiled into the app for 64-bit ARM, on the
+  processor only). Its file is downloaded from your server, or picked from the phone's storage; it
+  is never part of the APK. A chat with it needs no connection at all.
 - The server address is typed in on first start; nothing about any server is built into the APK.
 - HTTPS only. Plain http is accepted for `127.0.0.1` / `localhost` alone, which is how the app is
   tried over a USB cable.
@@ -36,6 +46,72 @@ removes its stored session and certificate.
 anything in it calls an Android API newer than the oldest supported version.
 
 For a new version raise `NAME` and `CODE` in `src/local/qwenchat/Version.java`.
+
+### The on-device model's libraries
+
+    ./build-native.sh     # -> build/native/lib/arm64-v8a/*.so
+    ./build.sh            # puts them into the APK when they are there; without them the app is built as before
+    ./build.sh --native   # both in one go
+
+`build-native.sh` needs the Android NDK (the newest one under `$ANDROID_SDK_ROOT/ndk`, or `ANDROID_NDK`;
+`sdkmanager "ndk;27.3.13750724"` installs the one this was built with), CMake and Ninja, and a checkout
+of llama.cpp: `LLAMA_CPP_DIR`, by default `~/src/llama.cpp`. Nothing is written to that checkout.
+The commit it was built from is kept in `build/native/lib/llama.cpp.commit`. The first build downloads one
+thing, the sources of Arm's KleidiAI kernels (the release archive llama.cpp's own build names and checks
+against a hash, from github.com/ARM-software/kleidiai), into `build/native/deps`, where `--clean` leaves it;
+`KLEIDIAI=0 ./build-native.sh` builds without them and downloads nothing.
+
+- `native/engine.cpp` is the engine (load, the chat template stored in the model file, generation, tool
+  calls); `native/cores.h` decides which cores it computes on; `native/llama_jni.cpp` is the bridge to
+  `LocalLlama.java`. They become `libdisconnect_llama.so`.
+- llama.cpp is built the way its own Android example is: one `libggml-cpu-*.so` per generation of ARM
+  processors (ARMv8.0, 8.2 with dot product, 8.2 with half floats, 8.6 with i8mm, 9.0 with SVE2, and two for
+  9.2 with SME), and the one that fits the phone is picked when the app starts. A Tensor G4 should get the
+  ARMv9.0 one, an old phone still runs. This is why the manifest has `extractNativeLibs`: the libraries have
+  to be files in a folder to be picked from.
+- Arm's KleidiAI kernels (`GGML_CPU_KLEIDIAI`) are built into every variant. Which of them a processor uses
+  is decided when the library loads, and it depends on the model file: with this llama.cpp, a processor
+  with i8mm but without SME2 (a Tensor G4) gets them for `Q4_0`, `Q8_0` and `Q6_K` matrices, and its `Q4_K`
+  kernels need SME2. So of a `Q4_K_M` file the `Q4_K` matrices, most of it, stay with llama.cpp's own i8mm
+  code as before, and the `Q6_K` ones go to KleidiAI, which holds them as 8-bit numbers with one scale a row.
+- Threads: ggml's own pool, not OpenMP (`GGML_OPENMP=OFF`), so no `libomp.so` is shipped. A phone's cores are
+  not alike, and a thread on a small core holds up all the others at the end of every step. The engine reads
+  each core's top frequency (`/sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_max_freq`, else `cpu_capacity`),
+  leaves out the slowest group when it is slower than four fifths of the fastest, and keeps as many threads
+  as there are cores left on exactly those: four on cores 4-7 of a Tensor G4, none on its four Cortex-A520.
+  Android undoes that whenever it moves the app between its groups of cores (background and back), so the
+  engine looks before every token and puts the threads back. `host_test --cores` shows the choice for a few
+  known phones.
+- What the attention layers remember is kept in 8 bits a number (`type_k`, `type_v` = `Q8_0`, with llama.cpp's
+  flash attention, which that needs): half the memory of the default. A model that cannot have it gets 16.
+- "Details" under the loaded model in the model sheet shows all of this: the library that was picked,
+  whether it has KleidiAI, the threads and their cores, each group of cores with its top frequency, and the
+  speed of the reply being written or of the last one. It is shown there and goes nowhere else.
+- Every library is linked for 16 KB memory pages (`max-page-size=16384`), which Android 15 and later can
+  use; the script checks that, and that each library is 64-bit ARM and depends on nothing that is not in the
+  folder or in Android. `build.sh` stores them uncompressed, aligns the APK to 16 KB, and checks both.
+- Processor only: no GPU or NPU code. llama.cpp's Vulkan backend does not build with the NDK as it comes
+  (it wants `vulkan/vulkan.hpp`, which NDK 27 does not have, and builds Shaderc from sources it downloads),
+  so there is no switch for the phone's GPU.
+- Licences: llama.cpp is MIT (`native/llama.cpp.LICENSE`), KleidiAI is Apache 2.0 (`native/kleidiai.LICENSE`).
+- Memory: the model file is mapped, but llama.cpp rearranges the 4-bit matrices of a Q4_K file for the
+  processor's faster code (and KleidiAI holds 6-bit ones in 8 bits), so while a model is loaded at least as
+  much memory as the file is large is the app's own, plus the context.
+- Qwen3.5 has a recurrent part, and a context with one cannot drop its last tokens the way an ordinary one
+  can. So that not every message makes the phone read the whole conversation again, the engine keeps two
+  states to go back to, as llama.cpp's server does with its context checkpoints: the end of the user's last
+  message and the end of the latest tool result (tens of megabytes each for the 4B model, by its layer
+  sizes; not measured yet).
+- `./build-native.sh --host-test` builds `build/native/cmake-host/bin/host_test` for this machine.
+  `host_test --vocab FILE.gguf [TEMPLATE.jinja]` tries the tokenizer and the template without any model
+  weights; `host_test --cores` tries the choice of cores, and what the engine counts on from ggml's pool of
+  threads (by adding two small vectors, no model); `host_test MODEL.gguf` loads a model on the processor
+  and tries generation, chat, reuse of the context, a tool call and stopping.
+
+0.13.0 ran Qwen3.5 4B (Q4_K_M) on a Pixel 9 Pro XL at about 5 tokens a second. What 0.13.1 changes for speed
+(the threads and their cores, KleidiAI, the 8-bit attention memory) is built and checked as above, and the
+choice of cores and the pool of threads are tried with `host_test --cores`; none of it has been run on a
+phone yet, with a model's weights or without, and the KleidiAI kernels cannot be run on the desk machine at all.
 
 ## Install
 
@@ -78,9 +154,9 @@ To try it at the desk without any proxy:
   If the app is off the screen, a notification says the model is asking. Each search is listed under
   the reply; tap it for the sources. The search is made by your server, not by the phone.
 - **Tools.** "Tools" under the message box (or `/tools`) lists what your server offers the model:
-  web search, running code, skills, tool servers. Each is Off, Ask or Allow for the open chat;
+  web search, running code, skills, tool servers. Each is Off, Ask first or Allow for the open chat;
   Settings → "Tools in new chats" chooses what a new chat starts with (nothing, until you choose).
-  With Ask the reply waits and shows what the model wants to do before it happens: the whole script
+  With "Ask first" the reply waits and shows what the model wants to do before it happens: the whole script
   for a code run, the values passed for a tool. "Always in this chat" stops the asking for code in
   that chat; for a tool server it covers only the one tool you were asked about, and the sheet
   shows which tools no longer ask, with "Ask again". Every call is listed under the reply; tap it
@@ -105,12 +181,81 @@ To try it at the desk without any proxy:
   what is typed after `/compact` says what the notes should attend to. The notes can be dropped
   again; the messages are never deleted. Settings can turn this off, in which case the oldest
   messages are left out instead.
-- **Location.** When the server has it on, "Tools" has Location (Off / Ask / Allow) and the choice between the
+- **Location.** When the server has it on, "Tools" has Location (Off / Ask first / Allow) and the choice between the
   nearest town and exact coordinates. The position comes from Android's `LocationManager` (no Play services
   code in the app), asked for only when the model asks and the app is open. Android's permission question comes
   the first time: approximate, or precise when exact coordinates are chosen. On most phones Android's own
   network location is a Google service; that is the phone's doing and can be turned off in Android's settings
   ("Location accuracy"), after which satellites are used.
+- **A model on this phone.** The state at the top opens the model sheet. Its two tabs, *This phone* and
+  *Desktop server*, choose which of the two answers new messages, and show that side's panel; the dot on a tab
+  is filled while that side's model is loaded. Neither model is stopped by choosing the other. *This phone*:
+  the files that are installed, the one in use first with Load or Unload, the size of its context, Delete,
+  and one line such as "Loaded · 5.7 tok/s · 8k ctx · 5.40 GB" with the full figures behind "Details"; under
+  them the models your server offers (the main README says where their files go) with Download, and
+  "Import .gguf" for a file you already have. A download goes on while the app is off the screen, continues
+  where it stopped after a break, and is checked against its SHA-256 before the file is used; a file that does
+  not match is deleted. The file is kept in the app's own storage. *Desktop server*: its state in a line, the
+  graphics memory, and its models and modes. With no model on the phone yet, the phone's tab still opens, and
+  the desktop server goes on answering until there is one.
+  - Both models can be loaded at once, and the choice can change in the middle of a chat: each message goes to
+    the one chosen when it is sent, and the conversation stays whole. A reply written on the phone is marked
+    "on this phone" under it.
+  - The phone's model is loaded by the first message it is to answer (or "Load") and stays loaded until
+    "Unload". On a phone with less than about 11 GB of memory it also makes way when the app has gone to the
+    background and nothing is being written; the next message loads it again. How much it can read at once
+    ("Context") follows the phone's memory: 2,048 tokens below about 7 GB, 4,096 below about 11 GB, otherwise
+    what the server's list says (8,192 unless set); it can be set by hand. When a conversation outgrows it,
+    the oldest messages are left out.
+  - With the phone's model chosen, a new chat is kept on the phone and no server is needed: the app works in
+    flight mode. Such chats are in the list of chats, marked "on phone". Sending a message from one of them to
+    the desktop model moves the chat to the server. In a chat of the server's, what the phone's model wrote is
+    given to the server when the reply is done; if the server cannot be reached then, the conversation goes on
+    as a chat on the phone and nothing is lost.
+  - The model is given the conversation and your instructions (the chat's, or the general ones from Settings as
+    last seen). While *Clock* is on in its tools, each of your messages is given to it with a first line that
+    says when it was sent, like `[Monday, 21 December 2026, 08:15, Europe/Berlin]`, so it knows the day and the
+    time without asking; the line is not shown in the chat and not stored with the message. Nothing else is
+    put in front of it. "Thinking" under the message box is On or Off for it.
+  - Its tools ("Tools" under the message box while it is chosen) are the phone's own choices, for every chat:
+    the *location* (coordinates and time zone, rounded to about a kilometre unless exact
+    coordinates are chosen; nothing is looked up); *web search*, made by your server; and *Ask the desktop
+    model*, with which the phone's model puts a question to the model on your server and works with the answer.
+    The last two are only offered to the model while the server can be reached, and the question to the desktop
+    model shows its whole text before it is sent, like every "Ask first" tool. The model is told to put code,
+    research, longer analysis, harder mathematics and facts it is not sure of to the desktop model. If the
+    server does not answer (15 seconds to reach it, 90 seconds without a sign of life), the model is told so
+    and the reply goes on.
+  - A phone reads slowly, so the phone's model gets little to read. Of a web search it is given the first four
+    results, each with its title, its site and at most 250 characters of excerpt, 1,400 characters in all, and
+    it can search twice in one reply; a third search is not made, and it is told to answer with what it has or
+    to ask the desktop model. The list of tools itself is read before every conversation: each tool is
+    described in one short sentence, and a tool that is turned off is not in the list at all, so turning off
+    what you do not use makes the first reply start sooner.
+  - Three tools that read something: the *weather* (now, today and tomorrow, in Fahrenheit and miles per
+    hour, for a place the model names or, without one, for where the phone last was; this is the one that goes
+    to open-meteo.com, see "Permissions" above, and only Android's approximate location is used for it, never
+    the satellite receiver); the *calendar* (the next events on this phone, today and tomorrow unless the model
+    asks for up to two weeks, at most 15, each as one line with its time, title and place; read on the phone
+    and given to the model); and *battery and network* (charge, charging or not, Wi-Fi, mobile network or
+    offline). All three start as "Ask first".
+  - It can also do six things on the phone, none of which needs a connection or the server: start a *timer*
+    and set an *alarm* (in the clock app), open *directions* (in the maps app), look a name up in the
+    *contacts* (at most five matches with their numbers, given to the model and kept in the chat), start a
+    *phone call*, and write a *text message*. All six start as "Ask first", and the question shows exactly
+    what would be done: "Set timer: 10 minutes (Pasta)", "Alarm: 6:30 AM", "Call Andrew (+1-555-0100)",
+    "Text Andrew (+1-555-0100): On my way". A call and a message are asked about every time; there is no
+    "Always in this chat" for them. Android's own permission is asked for only when a call you allowed needs
+    it. Without the permission to place calls, the dialer opens with the number and you press call. A message
+    is written into the messaging app for you to send, unless "Direct SMS send" is turned on under *Text
+    messages* in the tools sheet and Android has given the permission; Android 15 and later may refuse that
+    to an app that did not come from a store until "Allow restricted settings" is chosen for it. These are
+    done while the app is on the screen: a tool set to "Allow" waits until you open the app.
+  - Files attached to a message for the phone's model become part of the message's text. Skills, running code,
+    tool servers, notes on long conversations and the context sheet belong to the server's model. Files that
+    were attached to earlier messages of a server's chat are not shown to the phone's model.
+  - Signed out, or never signed in again after the server was moved? With a model on the phone the app still
+    opens; "Sign in" is in the model sheet.
 - **A sleeping model.** If the model server unloads the model when idle, the chip at the top says
   "asleep". Send as usual: the reply shows "Waking the model…" until it is loaded again. Looking at
   chats, the model sheet or the context sheet does not wake it.
@@ -186,5 +331,14 @@ That build is debuggable and is not meant for the phone.
       Commands.java       the "/" commands and what is offered while typing one
       Attach.java         reading a picked or shared text file
       ReplyService.java   follows a reply while the app is off the screen, then notifies
+      LocalLlama.java     the on-device model: the Java side of native/llama_jni.cpp
+      Phone.java          replies from the on-device model, in the shapes the server uses; its tools; where its chats go
+      PhoneModels.java    model files: the server's list, download in parts, SHA-256 check, import
+      PhoneSheet.java     the phone's part of the model sheet, and the tools of the phone's model
+      PhoneActions.java   what the phone's model does on the phone: timer, alarm, directions, contacts, call, text message,
+                          calendar, battery and network, and the weather; and how each tool is described to the model
+      PhoneService.java   keeps a download or a reply on the phone going while the app is off the screen
+      LocalStore.java     chats kept on the phone
       Ui.java  Msg.java  Version.java
+    native/               engine.cpp, cores.h, llama_jni.cpp, CMakeLists.txt: llama.cpp for the phone (see Build)
     res/                  colours (light and dark), icons, network and backup rules

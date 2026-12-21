@@ -1,8 +1,8 @@
 package local.qwenchat;
 
 final class Version {
-    static final String NAME = "0.12.1";
-    static final int CODE = 19;
+    static final String NAME = "0.13.3";
+    static final int CODE = 26;
 
     private Version() {}
 }

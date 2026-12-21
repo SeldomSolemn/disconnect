@@ -28,8 +28,10 @@ telemetry, ending in a one-click setup. What works today and what is planned are
 
 - **Zero telemetry.** No analytics, no crash reporting, no update checks and no calls to anyone else, in the
   server or in either client. Text written by the model cannot make a client call out either (remote images are
-  shown as links, never loaded). The only optional outbound call is web search, which is off by default and, when
-  turned on, goes to the search service named in `search_url` (see "Web search").
+  shown as links, never loaded). The optional outbound calls are web search, which is off by default and, when
+  turned on, goes to the search service named in `search_url` (see "Web search"), and the weather tool of the
+  model on the phone, which you allow call by call or turn off and which asks open-meteo.com
+  (see [android/README.md](android/README.md)).
 - **Self-hosted.** The gateway listens on loopback. You decide how, and whether, to reach it from elsewhere. The
   suggested way is your own reverse proxy with TLS (`deploy/Caddyfile.example`). Do not expose the plain port to
   the internet.
@@ -87,7 +89,7 @@ Defaults are in `qwenchat/config.py`. Override them in `~/.config/qwen-chat/conf
 | `data_dir` | `~/.local/share/qwen-chat` | chats, sessions, password hash (`chat.db`, mode 600) |
 | `model_control` | `true` | allow start / switch / stop of the model from the clients |
 | `launcher` | `~/.local/bin/qwen-stack` | optional script you provide that starts the model: run as `launcher --<mode>` and `launcher --stop` with `QWEN_STACK_NO_UI=1`. Without one, set `model_control` to `false` |
-| `models` | `{}` | several models to choose from, one running at a time on the upstream port: `{"id": {"label": "...", "launcher": "...", "modes": [...], "default_mode": "...", "match": "part of the model file's path"}}`. Two more keys for a model that needs them: `"contexts": {"mode": context size}` when its modes start it with other context sizes than `qwen-stack`'s (the running mode is told by the context size), and `"efforts": {"none": "low"}` to send it another thinking level in place of one (here: a model that cannot think less than `low`). A level the running model's template refuses is sent as the nearest one it has, so a chat keeps working when the model is switched. The clients then show a model picker. `GET /api/models` lists them and the running one; `POST /api/model/switch {"model": "id"}` stops what runs, starts that one, waits for it, and goes back to the model that ran before if it does not start. Replies sent during a switch wait for it, and a message sent with `"model": "id"` switches first. Empty: the one `launcher` |
+| `models` | `{}` | several models to choose from, one running at a time on the upstream port: `{"id": {"label": "...", "launcher": "...", "modes": [...], "default_mode": "...", "match": "part of the model file's path"}}`. Two more keys for a model that needs them: `"contexts": {"mode": context size}` when its modes start it with other context sizes than `qwen-stack`'s (the running mode is told by the context size), and `"efforts": {"none": "low"}` to send it another thinking level in place of one (here: a model that cannot think less than `low`), and `"vram": 6000` or `"vram": {"mode": MiB}` for the graphics memory it takes, shown where a model is chosen until the gateway has measured it (below). A level the running model's template refuses is sent as the nearest one it has, so a chat keeps working when the model is switched. The clients then show a model picker. `GET /api/models` lists them and the running one; `POST /api/model/switch {"model": "id"}` stops what runs, starts that one, waits for it, and goes back to the model that ran before if it does not start. Replies sent during a switch wait for it, and a message sent with `"model": "id"` switches first. Empty: the one `launcher` |
 | `modes` | `short, everyday, desk, full` | the modes offered |
 | `max_tool_calls` | `300` | tool calls in one reply before it is stopped as going in circles |
 | `cookie_secure` | `true` | session cookie is `Secure` |
@@ -100,6 +102,7 @@ Defaults are in `qwenchat/config.py`. Override them in `~/.config/qwen-chat/conf
 | `code_timeout`, `code_memory_mb`, `code_disk_mb` | `60`, `2048`, `256` | what one run may take: seconds, memory, and what a chat's work folder may hold |
 | `skills_dir` | `~/.config/qwen-chat/skills` | folders of your own instructions the model can load (see below) |
 | `mcp_servers` | `{}` | tool servers (MCP) the model may use (see below) |
+| `phone_models_dir` | `~/.local/share/qwen-chat/phone` | the folder of model files the Android app can download to run on the phone itself (see below). The environment variable `DISCONNECT_PHONE_MODELS_DIR` sets it as well |
 | `session_days` | `30` | a client stays signed in this long after its last use |
 | `max_output_tokens` | `16384` | default cap for one reply; changeable in the app's settings |
 | `compact_prompt` | empty | the message that asks the model for notes when a conversation is shortened; empty uses the one in `compact.py` |
@@ -141,6 +144,23 @@ conversation is sent to the model. Saved prompts are a list of `{name, text}` in
 
 Earlier thinking is not sent back to the model, only earlier answers. When a chat outgrows the
 model's context, the oldest messages are left out and the reply says so.
+
+## What a model takes of the graphics memory
+
+`GET /api/status` gives each model in `"models"` a `"vram"`: `{"mode": MiB}` (the key is `""` for a
+model without modes), the estimate the app shows beside each choice in its model sheet. An option
+that needs more than will be free once the running model is stopped says by how much.
+
+- While a model runs, the gateway reads what its server process holds from the kernel
+  (`/proc/PID/fdinfo`, the `drm-resident-vram` of each graphics client) and gives it as
+  `"vram": {"used", "total", "model"}`. Nothing is asked of llama-server for this.
+- The most a run held is kept in `vram.json` in the data folder, together with the most the run
+  before it held; the larger of the two is the estimate. So a model that was just started and has
+  not filled its context does not lower it, and a launcher that starts the model smaller shows after
+  two runs.
+- Until a model and mode has run, `"vram"` in the model's config is used (see `models` above).
+  Without either there is no figure.
+- Drivers that do not give per-process numbers (NVIDIA's own) leave only the config.
 
 ## A model that sleeps
 
@@ -194,7 +214,7 @@ the length of the text and `"exact"` is false.
 
 ## Web search
 
-The one thing here that talks to a host that is not yours, so it is off twice over: `web_search`
+The one thing on the server that talks to a host that is not yours, so it is off twice over: `web_search`
 must be set in the config, and then it must be turned on in a chat (`PATCH /api/chats/<id>` with
 `{"web_search": "ask"}` or `"auto"`; the app has a switch and `/web`). A chat starts with `"off"`.
 
@@ -323,7 +343,7 @@ that is another outside host besides the search service. Servers are told the cl
 
 Off unless `"location": true` is in the config. A chat with Location on offers the model one tool, `get_location`.
 The position is the phone's: the Android app gets it from Android's own location service when the model asks
-(and, with "Ask", after you said yes), and sends it with its answer to the call. Nothing is tracked or stored on
+(and, with "Ask first", after you said yes), and sends it with its answer to the call. Nothing is tracked or stored on
 the phone, and the app only asks for it while it is open.
 
 - **What the model is told** is one setting for all chats (`location_detail`, in the tools sheet): the *nearest
@@ -335,6 +355,60 @@ the phone, and the app only asks for it while it is open.
 - With **web search on in the same chat**, the model can put the place into a search; the question says so.
 - "Allow" skips the question, not the phone: the reply waits until the open app has sent the position.
 - Only the Android app can supply a position; the terminal client answers that it has none.
+
+## A model on the phone
+
+The Android app can run a small model on the phone's own processor (llama.cpp, built into the app; see
+`android/README.md`). The gateway does not run that model. It does three things for it: it hands out the model
+file, it answers a question the phone's model puts to the model that runs here, and it keeps what was said.
+
+**The files.** Every `.gguf` in `phone_models_dir` is offered. Nothing is ever put into the app itself.
+
+    ./qwen-chat phone-models        # the folder, what is in it, and how to put the first model there
+
+The first model the app was built for is Qwen3.5 4B at Q4_K_M, the file `Qwen3.5-4B-Q4_K_M.gguf` (about
+2.55 GiB) from the Hugging Face repository `unsloth/Qwen3.5-4B-GGUF`:
+
+    mkdir -p ~/.local/share/qwen-chat/phone
+    curl -L --fail -C - -o ~/.local/share/qwen-chat/phone/Qwen3.5-4B-Q4_K_M.gguf \
+      https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf
+
+Compare its SHA-256 (`sha256sum FILE`) with the one on the file's page there. The gateway needs no restart.
+An optional `manifest.json` in the folder gives a file a better name or other values, and can pin its hash:
+
+    {"models": [{"filename": "Qwen3.5-4B-Q4_K_M.gguf", "id": "qwen3.5-4b-q4_k_m", "name": "Qwen3.5 4B",
+                 "context_default": 8192, "sha256": "..."}]}
+
+- `GET /api/phone-models` lists them: `{"models": [{"id", "name", "filename", "size_bytes", "sha256",
+  "context_default", "download_url"}]}`. The gateway hashes a file in the background the first time it sees it
+  (and again when its size or date changes); until then `sha256` is `null` and the app waits. A file that does
+  not match a hash pinned in `manifest.json` is listed with an `error` and not handed out.
+- `GET /api/phone-models/<id>/file` sends the file. A `Range` header gets that part (`206`, or `416` when it lies
+  outside the file), so a download that broke off goes on where it stopped; `If-Range` with the `ETag` of the
+  earlier answer gets the whole file instead when the file has changed since. Both need the session, like
+  everything else here.
+- The app checks the SHA-256 of what it downloaded against the list before it uses the file. `download_url` may
+  also be an absolute `https://` address: a list that points at files hosted elsewhere, each pinned by its
+  hash, needs nothing new in the app. The app can also take a `.gguf` that is already on the phone.
+
+**The two models together.** The phone's model and the one that runs here can both be loaded. In the app,
+each message goes to the one that is chosen at that moment, in the same chat.
+
+- `POST /api/ask {"prompt": "..."}` is the phone's model asking the model here (its tool `ask_desktop`, which
+  the app only offers while the gateway is reachable and a model runs, and which waits for your yes unless you
+  allowed it). The model is given that prompt and nothing else; nothing is stored. The answer comes as
+  server-sent events ending with `{"t": "end", "status", "content", "error", "model", "stats"}`. Closing the
+  connection stops the answer.
+- `POST /api/search {"query": "..."}` makes one web search for the phone's model, with the search service set
+  above. `409` when `web_search` is off.
+- `POST /api/chats/<id>/append` adds an exchange that was written on the phone to a chat, so the chat stays
+  whole here: `{"messages": [{"role": "user", ...}, {"role": "assistant", "content", "reasoning", "status",
+  "error", "stats", "calls"}]}`, with `"replace_from": id` or `"regenerate": true` when the exchange replaces
+  an earlier one. No reply is started. Such a reply is marked `stats.by = "phone"`. The tool calls the phone's
+  model made are kept to be shown; the model here is given the reply's text only.
+
+A chat that was begun with the phone's model while no server was involved is kept on the phone. It comes here,
+as a new chat, when a message in it is sent to the model that runs here.
 
 ## Queue, steering, pins
 
@@ -393,7 +467,8 @@ it is refused. It cannot give a position: a call for the location is answered wi
 
 `tests/fake_llama.py` is a stand-in model server; the tests run the real gateway against it. Web
 search is tested against a stand-in search service inside the tests and MCP against
-`tests/fake_mcp.py`; no test goes to the internet. `tests/test_sandbox.py` tries the box for running
+`tests/fake_mcp.py`; no test goes to the internet. `tests/test_phone.py` tries the list of phone models and the
+download in parts with a small made-up file, and the question from the phone's model against the stand-in. `tests/test_sandbox.py` tries the box for running
 code directly (skipped where bubblewrap is missing).
 
 ## Layout
@@ -402,6 +477,7 @@ code directly (skipped where bubblewrap is missing).
                 tools.py (what the model may use, skills)  sandbox.py (the box for running code)  mcp.py (tool servers)
                 compact.py (notes in place of older messages)
                 model.py (start/stop)
+                phone.py (model files for the phone)  ask.py (a question from the phone's model)
                 app.py (HTTP)
     cli/        qchat, the terminal client
     android/    the Android app (plain Java, built by a script; see android/README.md)

@@ -25,6 +25,7 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.KeyManagerFactory;
@@ -117,6 +118,88 @@ final class Api {
         return c;
     }
 
+    /**
+     * A connection for something large or long: a model file, the answer to a question. {@code pathOrUrl}: a path
+     * on the gateway, which gets the session and the client certificate, or an https address elsewhere (a model
+     * file on a public host), which gets neither.
+     */
+    HttpURLConnection connect(String method, String pathOrUrl, int readTimeoutMs) throws IOException {
+        if (pathOrUrl.startsWith("/")) return open(method, pathOrUrl, readTimeoutMs);
+        URL url = new URL(pathOrUrl);
+        if (!"https".equals(url.getProtocol())) throw new IOException("Only https addresses are allowed (CLEARTEXT).");
+        HttpURLConnection c = (HttpURLConnection) url.openConnection();
+        c.setRequestMethod(method);
+        c.setConnectTimeout(12000);
+        c.setReadTimeout(readTimeoutMs);
+        c.setUseCaches(false);
+        c.setRequestProperty("User-Agent", "qwen-chat-android/" + Version.NAME);
+        return c;
+    }
+
+    /**
+     * Asks the model that runs on the server one question (POST /api/ask) and waits for the whole answer: the
+     * last event, {"status", "content", "error", "model", "stats"}. Blocking, for a worker thread. {@code progress}
+     * gets the events before it, on that thread. {@code holder} is given the connection, so that another thread
+     * can end the wait by disconnecting it; {@code cancel} says that this was the reason.
+     */
+    static final int ASK_CONNECT_MS = 15_000, ASK_READ_MS = 90_000;
+
+    JSONObject ask(String prompt, Events progress, AtomicReference<HttpURLConnection> holder, AtomicBoolean cancel) throws Failure {
+        HttpURLConnection c = null;
+        try {
+            // The server sends a keep-alive every few seconds while its model works, so a minute and a half
+            // without a byte means it is gone; and it gets a little longer than other calls to be found at all.
+            c = open("POST", "/api/ask", ASK_READ_MS);
+            c.setConnectTimeout(ASK_CONNECT_MS);
+            holder.set(c);
+            byte[] data = json("prompt", prompt).toString().getBytes(StandardCharsets.UTF_8);
+            c.setRequestProperty("X-QC", "1");
+            c.setRequestProperty("Content-Type", "application/json");
+            c.setRequestProperty("Accept", "text/event-stream");
+            c.setRequestProperty("Accept-Encoding", "identity");
+            c.setDoOutput(true);
+            c.setFixedLengthStreamingMode(data.length);
+            try (OutputStream out = c.getOutputStream()) {
+                out.write(data);
+            }
+            int status = c.getResponseCode();
+            if (status != 200) {
+                String text = readAll(c.getErrorStream());
+                String message = "The server answered with an error (" + status + ").";
+                try {
+                    message = new JSONObject(text).optString("error", message);
+                } catch (JSONException ignored) {
+                    // not the gateway's own error: the status says enough
+                }
+                throw new Failure(status, status == 404 ? "The server is too old to be asked by the phone's model." : message, null);
+            }
+            BufferedReader reader = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8));
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (cancel.get()) break;
+                if (!line.startsWith("data:")) continue;
+                JSONObject event = new JSONObject(line.substring(5).trim());
+                if ("end".equals(event.optString("t"))) return event;
+                if (progress != null) progress.onEvent(event);
+            }
+            throw new Failure(0, cancel.get() ? "Stopped." : "The connection to the server was lost before the answer was complete.", null);
+        } catch (JSONException e) {
+            throw new Failure(0, "The server's answer could not be read.", null);
+        } catch (SocketTimeoutException e) {
+            if (cancel.get()) throw new Failure(0, "Stopped.", null);
+            // which of the two waits ran out: before the server was reached, or while it was to answer
+            boolean reached = c != null && !String.valueOf(e.getMessage()).toLowerCase(Locale.ROOT).contains("connect");
+            throw new Failure(0, reached ? "The desktop server sent nothing for " + ASK_READ_MS / 1000 + " seconds."
+                    : "The desktop server could not be reached within " + ASK_CONNECT_MS / 1000 + " seconds.", null);
+        } catch (IOException e) {
+            if (cancel.get()) throw new Failure(0, "Stopped.", null);
+            throw unreachable(e);
+        } finally {
+            holder.set(null);
+            if (c != null) c.disconnect();
+        }
+    }
+
     private static String readAll(InputStream in) throws IOException {
         if (in == null) return "";
         ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -127,7 +210,7 @@ final class Api {
     }
 
     /** Says in plain words why the server could not be reached. */
-    private static Failure unreachable(IOException e) {
+    static Failure unreachable(IOException e) {
         String detail = (e.getMessage() + " " + e.getCause()).toUpperCase(Locale.ROOT);
         String text;
         if (e instanceof UnknownHostException) {

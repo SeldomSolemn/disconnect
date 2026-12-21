@@ -25,7 +25,9 @@ DEFAULTS = {
     # launcher above. id -> {"label": "...", "launcher": "path", "modes": [...], "default_mode": "...",
     # "match": "a piece of the model file's path that tells this model apart"} and, when needed,
     # "contexts": {"mode": context size it starts the model with} (how the running mode is told; without it
-    # the sizes of qwen-stack's modes), "efforts": {"thinking level": "the level this model is sent instead"}
+    # the sizes of qwen-stack's modes), "efforts": {"thinking level": "the level this model is sent instead"},
+    # "vram": MiB of graphics memory it takes, one number or {"mode": MiB} (shown where a model is chosen,
+    # until the gateway has measured what the model really took)
     "models": {},
     # cookies are marked Secure; only turn this off for tests over plain http
     "cookie_secure": True,
@@ -50,6 +52,9 @@ DEFAULTS = {
     "mcp_servers": {},
     "session_days": 30,
     "max_output_tokens": 16384,
+    # model files the Android app can download and run on the phone itself (phone.py); the gateway only hands
+    # them out. Also settable as DISCONNECT_PHONE_MODELS_DIR
+    "phone_models_dir": "~/.local/share/qwen-chat/phone",
     # the message that asks the model for notes when a conversation is shortened; empty: the one in compact.py
     "compact_prompt": "",
     "app_name": "Chat",
@@ -90,6 +95,9 @@ def load():
             cfg[key] = json.loads(raw)
         else:
             cfg[key] = raw
+    if os.environ.get("DISCONNECT_PHONE_MODELS_DIR") and "QWEN_CHAT_PHONE_MODELS_DIR" not in os.environ:
+        cfg["phone_models_dir"] = os.environ["DISCONNECT_PHONE_MODELS_DIR"]
+    cfg["phone_models_dir"] = str(Path(cfg["phone_models_dir"]).expanduser())
     cfg["data_dir"] = str(Path(cfg["data_dir"]).expanduser())
     cfg["launcher"] = str(Path(cfg["launcher"]).expanduser())
     cfg["skills_dir"] = str(Path(cfg["skills_dir"]).expanduser())

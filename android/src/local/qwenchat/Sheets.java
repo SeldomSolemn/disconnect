@@ -4,6 +4,7 @@ import android.app.Dialog;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.text.InputType;
 import android.text.SpannableString;
 import android.text.Spanned;
@@ -79,6 +80,40 @@ final class Sheets {
         return s;
     }
 
+    /**
+     * The words on an option of the model sheet: its name, and under it what it is ({@code info}) and what it
+     * takes of the graphics memory ({@code needs} MiB as the server estimates it, 0: not known).
+     * {@code room}: MiB that will be free for it once what runs now is stopped, or -1 when that is not
+     * known; an option that needs more than that says by how much.
+     */
+    private static CharSequence option(Context c, String first, String info, long needs, long room) {
+        String cost = cost(needs);
+        String second = info.isEmpty() ? cost : cost.isEmpty() ? info : info + " · " + cost;
+        if (needs <= 0 || room < 0 || needs <= room) return twoLines(c, first, second);
+        String over = Ui.count(needs - room) + " MiB more than is free";
+        SpannableString s = new SpannableString(first + "\n" + second + " · " + over);
+        s.setSpan(new RelativeSizeSpan(0.82f), first.length(), s.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        s.setSpan(new StyleSpan(Typeface.NORMAL), first.length(), s.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        s.setSpan(new ForegroundColorSpan(Ui.color(c, R.color.muted)), first.length(), s.length() - over.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        s.setSpan(new ForegroundColorSpan(Ui.color(c, R.color.warn)), s.length() - over.length(), s.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        return s;
+    }
+
+    /** MiB of graphics memory the server estimates for a model in a mode ({@code ""}: a model without modes); 0: not known. */
+    static long needs(JSONObject model, String mode) {
+        JSONObject vram = model == null ? null : model.optJSONObject("vram");
+        return vram == null ? 0 : vram.optLong(mode, 0);
+    }
+
+    /** "about 14,979 MiB", or nothing when the figure is not known. */
+    static String cost(long needs) {
+        return needs > 0 ? "about " + Ui.count(needs) + " MiB" : "";
+    }
+
+    private static String spoken(long needs) {
+        return needs > 0 ? ", about " + Ui.count(needs) + " MiB of graphics memory" : "";
+    }
+
     static String modeInfo(String mode) {
         switch (mode) {
             case "short": return "32k context";
@@ -90,30 +125,167 @@ final class Sheets {
     }
 
     // ---- model ------------------------------------------------------------------------------------
+    /** A tab of the model sheet: a dot that says whether that side's model is loaded, and the side's name. */
+    private static LinearLayout tab(Context c, LinearLayout row, String label) {
+        LinearLayout tab = Ui.row(c);
+        tab.setGravity(Gravity.CENTER);
+        tab.setPadding(Ui.dp(c, 10), Ui.dp(c, 9), Ui.dp(c, 10), Ui.dp(c, 9));
+        tab.setClickable(true);
+        tab.setFocusable(true);
+        tab.addView(new View(c), Ui.margins(Ui.lp(Ui.dp(c, 8), Ui.dp(c, 8)), 0, 0, Ui.dp(c, 7), 0));
+        TextView name = Ui.text(c, label, 14.5f, R.color.text);
+        Ui.singleLine(name);
+        tab.addView(name);
+        LinearLayout.LayoutParams lp = Ui.lp(0, Ui.WRAP, 1);
+        if (row.getChildCount() > 0) lp.leftMargin = Ui.dp(c, 6);
+        row.addView(tab, lp);
+        return tab;
+    }
+
+    /**
+     * Paints a tab: filled in the accent when its side answers new messages, outlined in the accent when its panel
+     * is shown without answering; the dot filled green when its model is loaded, hollow when not.
+     */
+    private static void paintTab(Context c, LinearLayout tab, boolean answers, boolean shown, boolean up, String spoken) {
+        int accent = Ui.color(c, R.color.accent);
+        tab.setBackground(Ui.ripple(c, answers ? Ui.round(c, accent, 10)
+                : Ui.round(c, Ui.color(c, R.color.surface2), 10, shown ? accent : Ui.color(c, R.color.border)), 10));
+        TextView name = (TextView) tab.getChildAt(1);
+        name.setTextColor(Ui.color(c, answers ? R.color.on_accent : R.color.text));
+        name.setTypeface(answers || shown ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        GradientDrawable dot = new GradientDrawable();
+        dot.setShape(GradientDrawable.OVAL);
+        int ring = Ui.color(c, answers ? R.color.on_accent : R.color.muted);
+        if (up) {
+            dot.setColor(Ui.color(c, R.color.ok));
+            if (answers) dot.setStroke(Ui.dp(c, 1.5f), ring); // keeps the green apart from the accent around it
+        } else {
+            dot.setColor(0);
+            dot.setStroke(Ui.dp(c, 1.5f), ring);
+        }
+        tab.getChildAt(0).setBackground(dot);
+        tab.setContentDescription(spoken);
+        tab.setSelected(shown);
+    }
+
+    /** Whether that side can answer new messages now: the phone only with a model file and its engine. */
+    private static boolean canAnswer(MainActivity a, boolean phone) {
+        return !phone || a.app.phone.available() && a.app.phone.models.active() != null;
+    }
+
+    /** The state of the server's model in a word or two, for its tab. */
+    private static String deskState(MainActivity a) {
+        if (!a.signedIn()) return "not signed in";
+        if (!a.serverKnown()) return "not connected";
+        String state = a.status.optString("state");
+        if ("ready".equals(state)) return a.status.optBoolean("sleeping") ? "asleep" : "loaded";
+        if ("starting".equals(state) || "loading".equals(state)) return "starting";
+        return "not running";
+    }
+
+    /** The state of the phone's model in a word or two, for its tab. */
+    private static String phoneState(MainActivity a) {
+        Phone phone = a.app.phone;
+        if (!phone.available()) return "cannot run a model";
+        if (phone.loading != null) return "loading";
+        if (phone.loaded()) return "loaded";
+        return phone.models.active() == null ? "no model yet" : "not loaded";
+    }
+
     static void model(MainActivity a) {
         LinearLayout box = sheet(a, "Model");
         Dialog dialog = dialog(box);
-        TextView line = Ui.text(a, "", 16, R.color.text);
-        box.addView(line, gap(a, 4));
-        TextView detail = Ui.text(a, "", 13.5f, R.color.muted);
-        box.addView(detail, gap(a, 2));
+        // which panel is shown: the side that answers when the sheet opens, then the tab tapped last
+        boolean[] onPhone = {a.app.phone.target()};
+
+        LinearLayout tabs = Ui.row(a);
+        LinearLayout phoneTab = tab(a, tabs, "This phone");
+        LinearLayout deskTab = tab(a, tabs, "Desktop server");
+        box.addView(tabs, gap(a, 6));
+        LinearLayout hint = Ui.row(a); // shown only when the panel open is not the side that answers
+        TextView hintText = Ui.text(a, "", 13, R.color.muted);
+        hint.addView(hintText, Ui.lp(0, Ui.WRAP, 1));
+        TextView answerHere = Ui.action(a, "Answer here");
+        hint.addView(answerHere);
+        box.addView(hint, gap(a, 4));
+
+        LinearLayout phone = Ui.column(a); // the model on this phone
+        box.addView(phone, gap(a, 8));
+        LinearLayout server = Ui.column(a); // the model on the server
+        box.addView(server, gap(a, 8));
+        TextView line = Ui.text(a, "", 15.5f, R.color.text);
+        server.addView(line, gap(a, 4));
+        TextView detail = Ui.text(a, "", 13, R.color.muted);
+        detail.setVisibility(View.GONE);
+        server.addView(detail, gap(a, 2));
         LinearLayout progress = Ui.column(a);
-        box.addView(progress, gap(a, 10));
-        TextView failure = Ui.text(a, "", 14, R.color.danger);
-        box.addView(failure, gap(a, 10));
+        progress.setVisibility(View.GONE);
+        server.addView(progress, gap(a, 8));
+        TextView failure = Ui.text(a, "", 13.5f, R.color.danger);
+        failure.setVisibility(View.GONE);
+        server.addView(failure, gap(a, 8));
         LinearLayout memory = Ui.column(a);
-        box.addView(memory, gap(a, 14));
+        server.addView(memory, gap(a, 12));
         LinearLayout buttons = Ui.column(a);
-        box.addView(buttons, gap(a, 8));
+        server.addView(buttons, gap(a, 2));
         TextView log = Ui.text(a, "", 11.5f, R.color.muted);
         log.setTypeface(Typeface.MONOSPACE);
         log.setBackground(Ui.round(a, Ui.color(a, R.color.code_bg), 10, Ui.color(a, R.color.border)));
         log.setPadding(Ui.dp(a, 10), Ui.dp(a, 8), Ui.dp(a, 10), Ui.dp(a, 8));
         log.setTextIsSelectable(true);
-        box.addView(log, gap(a, 14));
+        log.setVisibility(View.GONE);
+        server.addView(log, gap(a, 14));
+
+        // the tabs, the line under them and which panel is visible; changed in place, and only when their state changed
+        String[] drawn = {""};
+        Runnable header = () -> {
+            boolean toPhone = a.app.phone.target(), shownPhone = onPhone[0], phoneCan = canAnswer(a, true);
+            String phoneWords = phoneState(a), deskWords = deskState(a);
+            String sig = toPhone + "|" + shownPhone + "|" + phoneCan + "|" + phoneWords + "|" + deskWords;
+            if (sig.equals(drawn[0])) return;
+            drawn[0] = sig;
+            paintTab(a, phoneTab, toPhone, shownPhone, "loaded".equals(phoneWords),
+                    "This phone, " + phoneWords + (toPhone ? ", answers new messages" : ""));
+            paintTab(a, deskTab, !toPhone, !shownPhone, "loaded".equals(deskWords),
+                    "Desktop server, " + deskWords + (toPhone ? "" : ", answers new messages"));
+            if (shownPhone == toPhone) {
+                hint.setVisibility(View.GONE);
+            } else {
+                hintText.setText(toPhone ? "This phone answers new messages."
+                        : shownPhone && !phoneCan && a.app.phone.available() ? "The desktop server answers until there is a model here."
+                        : "The desktop server answers new messages.");
+                boolean can = shownPhone ? phoneCan : true;
+                answerHere.setVisibility(can ? View.VISIBLE : View.GONE);
+                answerHere.setContentDescription(shownPhone ? "Let this phone answer new messages" : "Let the desktop server answer new messages");
+                hint.setVisibility(View.VISIBLE);
+            }
+            phone.setVisibility(shownPhone ? View.VISIBLE : View.GONE);
+            server.setVisibility(shownPhone ? View.GONE : View.VISIBLE);
+        };
 
         Runnable paint = () -> {
+            header.run();
+            if (onPhone[0]) {
+                PhoneSheet.paint(a, phone);
+                return;
+            }
             JSONObject st = a.status;
+            if (!a.signedIn()) {
+                line.setText("Not signed in");
+                detail.setVisibility(View.GONE);
+                progress.setVisibility(View.GONE);
+                failure.setVisibility(View.GONE);
+                log.setVisibility(View.GONE);
+                memory.removeAllViews();
+                buttons.removeAllViews();
+                TextView in = Ui.button(a, "Sign in to the server…", Ui.PLAIN);
+                in.setOnClickListener(v -> {
+                    dialog.dismiss();
+                    a.openSetup(null);
+                });
+                buttons.addView(in, gap(a, 10));
+                return;
+            }
             if (st == null) {
                 line.setText("Asking the server…");
                 return;
@@ -128,23 +300,25 @@ final class Sheets {
             progress.removeAllViews();
             progress.setVisibility(View.GONE);
             if ("ready".equals(state)) {
+                // one line: "Asleep · Muse Glimmer 1.5 · desk (142k)"
                 boolean asleep = st.optBoolean("sleeping");
                 String label = a.activeModel();
-                first = (asleep ? "Asleep" : "Running") + (label != null ? ": " + label : "") + (mode != null ? " in " + mode + " mode" : "");
                 long context = st.optLong("n_ctx", 0);
-                second = asleep ? "It was idle and has left the graphics memory. The next message loads it again, which takes a moment."
-                        : (context > 0 ? Ui.count(context) + " tokens of context" : "")
-                        + (st.has("busy") ? (context > 0 ? " · " : "") + (st.optBoolean("busy") ? "answering a request right now" : "idle") : "");
+                StringBuilder s = new StringBuilder(asleep ? "Asleep" : "Loaded");
+                if (label != null) s.append(" · ").append(label);
+                if (mode != null) s.append(" · ").append(mode);
+                if (context > 0) s.append(" (").append(Ui.shortCount(context)).append(')');
+                if (!asleep && st.optBoolean("busy")) s.append(" · answering");
+                first = s.toString();
             } else if ("starting".equals(state) && job != null && models != null) {
-                first = "Switching to " + job.optString("label") + "… " + Ui.seconds(job.optDouble("age", 0));
+                first = ("switch".equals(job.optString("action")) ? "Switching to " : "Starting ") + job.optString("label") + "…";
                 String phase = MainActivity.switchPhase(job);
-                second = Character.toUpperCase(phase.charAt(0)) + phase.substring(1)
-                        + ". A switch takes about half a minute to a minute, longer the first time after a reboot. Messages sent meanwhile wait for it.";
+                second = Character.toUpperCase(phase.charAt(0)) + phase.substring(1) + " · " + Ui.seconds(job.optDouble("age", 0));
                 progress.addView(Ui.bar(a, MainActivity.switchShare(job)));
                 progress.setVisibility(View.VISIBLE);
             } else if ("starting".equals(state) && job != null) {
-                first = "Starting " + job.optString("mode") + " mode… " + Ui.seconds(job.optDouble("age", 0));
-                second = "Loading takes about half a minute, longer the first time after a reboot.";
+                first = "Starting " + job.optString("mode") + " mode…";
+                second = Ui.seconds(job.optDouble("age", 0));
             } else if ("loading".equals(state)) {
                 first = "Loading…";
             } else if (working && "stop".equals(job.optString("action"))) {
@@ -167,60 +341,88 @@ final class Sheets {
             if (vram != null && vram.optLong("total", 0) > 0) {
                 long used = vram.optLong("used"), total = vram.optLong("total");
                 LinearLayout labels = Ui.row(a);
-                labels.addView(Ui.text(a, "Graphics memory", 13.5f, R.color.muted), Ui.lp(0, Ui.WRAP, 1));
-                labels.addView(Ui.text(a, Ui.count(used) + " of " + Ui.count(total) + " MiB used", 13.5f, R.color.muted));
+                labels.addView(Ui.text(a, "VRAM", 13, R.color.muted), Ui.lp(0, Ui.WRAP, 1));
+                labels.addView(Ui.text(a, Ui.count(used) + " / " + Ui.count(total) + " MiB", 13, R.color.muted));
+                labels.setContentDescription("Graphics memory: " + Ui.count(used) + " of " + Ui.count(total) + " MiB used");
                 memory.addView(labels);
-                LinearLayout track = Ui.row(a);
-                track.setBackground(Ui.round(a, Ui.color(a, R.color.surface2), 4));
-                track.setClipToOutline(true);
-                View fill = new View(a);
-                fill.setBackground(Ui.round(a, Ui.color(a, R.color.accent), 4));
-                float share = Math.max(0.01f, Math.min(1f, used / (float) total));
-                track.addView(fill, Ui.lp(0, Ui.dp(a, 8), share));
-                track.addView(new View(a), Ui.lp(0, Ui.dp(a, 8), 1f - share));
-                memory.addView(track, gap(a, 6));
+                memory.addView(Ui.bar(a, used / (float) total), gap(a, 6));
             }
 
             buttons.removeAllViews();
             if (!st.optBoolean("control")) {
-                buttons.addView(Ui.text(a, "Starting and stopping the model from here is turned off.", 14, R.color.muted), gap(a, 8));
+                buttons.addView(Ui.text(a, "Starting and stopping the model from here is turned off.", 13.5f, R.color.muted), gap(a, 10));
             } else {
-                JSONArray modes = st.optJSONArray("modes");
-                if (models != null) {
-                    buttons.addView(Ui.label(a, "Model"), gap(a, 4));
-                    modes = null;
-                    for (int i = 0; i < models.length(); i++) {
-                        JSONObject m = models.optJSONObject(i);
-                        if (m == null) continue;
-                        String id = m.optString("id"), label = m.optString("label", id);
-                        boolean running = id.equals(active) && ("ready".equals(state) || "loading".equals(state));
-                        if (running) modes = m.optJSONArray("modes");
+                // every model under its own name, with the modes that are its own: nothing here starts "a mode" of no model
+                boolean up = "ready".equals(state) || "loading".equals(state);
+                boolean free = !working && !"loading".equals(state);
+                JSONArray modes = models == null ? st.optJSONArray("modes") : null; // one model: its modes are all there is to choose
+                // the graphics memory an option can have: what is free now and what the running model gives back.
+                // Not known while a model runs whose share the server cannot measure, or while one is being started.
+                long room = -1;
+                if (vram != null && vram.optLong("total", 0) > 0 && !working && (!up || vram.has("model"))) {
+                    room = vram.optLong("total") - vram.optLong("used") + (up ? vram.optLong("model") : 0);
+                }
+                JSONArray all = st.optJSONArray("models");
+                JSONObject only = models == null && all != null ? all.optJSONObject(0) : null; // the one model, for its estimates
+                String target = working && !"stop".equals(job.optString("action")) && !"restoring".equals(job.optString("phase"))
+                        ? job.optString("model") : null;
+                for (int i = 0; models != null && i < models.length(); i++) {
+                    JSONObject m = models.optJSONObject(i);
+                    if (m == null) continue;
+                    String id = m.optString("id"), label = m.optString("label", id);
+                    boolean running = up && id.equals(active);
+                    LinearLayout head = Ui.row(a);
+                    TextView title = Ui.text(a, label, 15, R.color.text);
+                    title.setTypeface(Typeface.DEFAULT_BOLD);
+                    head.addView(title, Ui.lp(0, Ui.WRAP, 1));
+                    String now = id.equals(target) ? "starting…" : !running ? "" : "loading".equals(state) ? "loading…"
+                            : st.optBoolean("sleeping") ? "asleep" : "running now";
+                    head.addView(Ui.text(a, now, 13, running && "ready".equals(state) ? R.color.ok : R.color.muted));
+                    buttons.addView(head, gap(a, 16));
+                    JSONArray own = m.optJSONArray("modes");
+                    if (own == null || own.length() == 0) {
+                        // a model without modes has the one way to run
+                        long needs = needs(m, "");
                         TextView button = Ui.button(a, "", Ui.PLAIN);
-                        String info = running ? "Running now" : ("ready".equals(state) ? "Stops the model that runs now first" : "");
-                        button.setText(twoLines(a, (running ? "✓ " : "ready".equals(state) || "loading".equals(state) ? "Switch to " : "Start ") + label, info));
+                        button.setText(option(a, running ? "✓ " + label : (up ? "Switch to " : "Start ") + label, "", needs, running ? -1 : room));
                         button.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
                         enable(button, !running && !working);
-                        button.setOnClickListener(v -> a.switchModel(id));
+                        button.setContentDescription((running ? label + ", running now" : (up ? "Switch to " : "Start ") + label) + spoken(needs));
+                        button.setOnClickListener(v -> a.switchModel(id, null));
                         buttons.addView(button, gap(a, 8));
                     }
-                    if (modes != null && modes.length() > 0) buttons.addView(Ui.label(a, "Mode"), gap(a, 14));
+                    for (int k = 0; own != null && k < own.length(); k++) {
+                        String name = own.optString(k);
+                        boolean on = running && "ready".equals(state) && name.equals(mode);
+                        TextView button = Ui.button(a, "", Ui.PLAIN);
+                        long needs = needs(m, name);
+                        button.setText(option(a, (on ? "✓ " : "") + name, modeInfo(name), needs, on ? -1 : room));
+                        button.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+                        enable(button, !on && free);
+                        button.setContentDescription(label + ", " + name + " mode" + (on ? ", running now" : "") + spoken(needs));
+                        button.setOnClickListener(v -> a.switchModel(id, name));
+                        buttons.addView(button, gap(a, 8));
+                    }
                 }
                 for (int i = 0; modes != null && i < modes.length(); i++) {
                     String name = modes.optString(i);
-                    if ("ready".equals(state) && name.equals(mode)) continue;
+                    boolean on = "ready".equals(state) && name.equals(mode);
                     TextView button = Ui.button(a, "", Ui.PLAIN);
-                    button.setText(twoLines(a, ("ready".equals(state) ? "Switch to " : "Start ") + name, modeInfo(name)));
+                    long needs = needs(only, name);
+                    button.setText(option(a, (on ? "✓ " : "") + name, on && modeInfo(name).isEmpty() && needs == 0 ? "Running now" : modeInfo(name),
+                            needs, on ? -1 : room));
                     button.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-                    enable(button, !working && !"loading".equals(state));
+                    enable(button, !on && free);
+                    button.setContentDescription(name + " mode" + (on ? ", running now" : "") + spoken(needs));
                     button.setOnClickListener(v -> a.startModel(name));
-                    buttons.addView(button, gap(a, 8));
+                    buttons.addView(button, gap(a, i == 0 ? 12 : 8));
                 }
                 if ("ready".equals(state) || "loading".equals(state)) {
                     TextView stop = Ui.button(a, "Stop the model", Ui.DANGER);
                     stop.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
                     enable(stop, !working);
                     stop.setOnClickListener(v -> a.stopModel());
-                    buttons.addView(stop, gap(a, 8));
+                    buttons.addView(stop, gap(a, models != null ? 20 : 8));
                 }
             }
 
@@ -237,9 +439,45 @@ final class Sheets {
                 if (!text.contentEquals(log.getText())) log.setText(text);
             }
         };
+
+        // A tab always opens its panel, so that a model can be got for the phone before it can answer; it also makes
+        // that side answer new messages when it can. Neither side's model is stopped by this.
+        phoneTab.setOnClickListener(v -> {
+            onPhone[0] = true;
+            if (canAnswer(a, true)) a.setTarget(true);
+            paint.run();
+        });
+        deskTab.setOnClickListener(v -> {
+            onPhone[0] = false;
+            a.setTarget(false);
+            paint.run();
+        });
+        answerHere.setOnClickListener(v -> {
+            if (canAnswer(a, onPhone[0])) a.setTarget(onPhone[0]);
+            paint.run();
+        });
+
         a.modelSheet = paint;
+        // the phone's part: its tab's dot always, its panel while it is shown
+        Runnable section = () -> {
+            header.run();
+            if (onPhone[0]) PhoneSheet.paint(a, phone);
+        };
+        a.phoneSection = section;
+        // how fast the phone's model is writing, while the sheet is open
+        Runnable[] tick = new Runnable[1];
+        tick[0] = () -> {
+            if (a.phoneSection != section) return; // this sheet was closed
+            if (a.app.phone.loaded()) section.run();
+            box.postDelayed(tick[0], 1000);
+        };
+        box.postDelayed(tick[0], 1000);
         a.refreshStatus();
-        dialog.setOnDismissListener(d -> a.modelSheet = null);
+        if (a.signedIn()) a.app.phone.models.refresh(null); // the server may have new files, or a checksum it was still working out
+        dialog.setOnDismissListener(d -> {
+            a.modelSheet = null;
+            a.phoneSection = null;
+        });
         paint.run();
         a.pollSoon();
         dialog.show();
@@ -312,8 +550,9 @@ final class Sheets {
     static void tools(MainActivity a, boolean defaults) {
         LinearLayout box = sheet(a, defaults ? "Tools in new chats" : "Tools in this chat");
         Dialog dialog = dialog(box);
-        box.addView(Ui.text(a, defaults ? "What a new chat starts with. Each chat can then be set differently, under its message box."
-                : "What the model may use in this chat. With “Ask”, every use waits for your yes; nothing is used in a chat where it is off.",
+        box.addView(Ui.text(a, (defaults ? "What a new chat starts with. Each chat can then be set differently, under its message box."
+                : "What the model may use in this chat.")
+                + " “Ask first”: every use waits for your yes. “Allow”: it is used without asking. Nothing that is off is used.",
                 14, R.color.muted), gap(a, 2));
         LinearLayout rows = Ui.column(a);
         box.addView(rows, gap(a, 4));
@@ -356,7 +595,7 @@ final class Sheets {
                 String now = "ask".equals(mode) || "allow".equals(mode) ? mode : "off";
                 // a skill is only read, so there is nothing to ask about
                 String[][] choices = "skills".equals(kind) ? new String[][]{{"off", "Off"}, {"allow", "On"}}
-                        : new String[][]{{"off", "Off"}, {"ask", "Ask"}, {"allow", "Allow"}};
+                        : new String[][]{{"off", "Off"}, {"ask", "Ask first"}, {"allow", "Allow"}};
                 if ("skills".equals(kind) && "ask".equals(now)) now = "allow";
                 LinearLayout pick = Ui.row(a);
                 for (String[] choice : choices) {
@@ -433,7 +672,7 @@ final class Sheets {
         paint[0].run();
         a.loadTools(); // the list may have changed on the server; this also starts tool servers that are not running
         if (!defaults) {
-            TextView fresh = Ui.action(a, "Choose what new chats start with…");
+            TextView fresh = Ui.action(a, "Tools in new chats…"); // the name it has in Settings
             fresh.setPadding(0, Ui.dp(a, 8), Ui.dp(a, 10), Ui.dp(a, 8));
             fresh.setOnClickListener(v -> {
                 dialog.dismiss();
@@ -562,7 +801,7 @@ final class Sheets {
         EditText longest = Ui.field(a, "16384", InputType.TYPE_CLASS_NUMBER);
         box.addView(longest);
         TextView message = Ui.text(a, "", 14, R.color.muted);
-        TextView save = Ui.button(a, "Save", Ui.PRIMARY);
+        TextView save = Ui.button(a, "Save instructions and reply length", Ui.PRIMARY); // everything below saves by itself
         save.setOnClickListener(v -> {
             int tokens;
             try {
@@ -677,7 +916,10 @@ final class Sheets {
             box.addView(Ui.text(a, "What the model may use (web search, running code, skills, tool servers) is set for each chat, "
                     + "under the message box. A new chat starts with what you choose here.", 14, R.color.muted), gap(a, 6));
             TextView tools = Ui.button(a, "Tools in new chats…", Ui.PLAIN);
-            tools.setOnClickListener(v -> tools(a, true));
+            tools.setOnClickListener(v -> {
+                dialog.dismiss(); // one sheet at a time, as with the saved prompts
+                tools(a, true);
+            });
             box.addView(tools, gap(a, 10));
         }
 

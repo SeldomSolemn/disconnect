@@ -1756,7 +1756,8 @@ class ModelSwitchTest(unittest.TestCase):
             launcher.chmod(0o755)
             models[name] = {"label": name.upper(), "launcher": str(launcher), "modes": modes,
                             "match": path.split("/")[-1].split(".")[0]}
-        models["a"].update(default_mode="everyday", contexts=contexts, efforts={"none": "low"})
+        models["a"].update(default_mode="everyday", contexts=contexts, efforts={"none": "low"}, vram={"short": 5000, "nosuch": 1})
+        models["b"].update(vram=3000)
         env = dict(os.environ, QWEN_CHAT_CONFIG=str(base / "none.json"), QWEN_CHAT_DATA_DIR=str(base / "data"),
                    QWEN_CHAT_LISTEN_PORT=str(cls.port), QWEN_CHAT_UPSTREAM=f"http://127.0.0.1:{cls.fake_port}",
                    QWEN_CHAT_COOKIE_SECURE="0", QWEN_CHAT_MODEL_CONTROL="1", QWEN_CHAT_MODELS=json.dumps(models))
@@ -1797,6 +1798,8 @@ class ModelSwitchTest(unittest.TestCase):
         _, st = c.request("GET", "/api/models")
         self.assertEqual([m["id"] for m in st["models"]], ["a", "b", "broken"])
         self.assertEqual(st["state"], "down")
+        # what each takes of the graphics memory, as the config says it: by mode, "" for a model without modes
+        self.assertEqual([m["vram"] for m in st["models"]], [{"short": 5000}, {"": 3000}, {}])
         self.assertEqual(c.request("POST", "/api/model/switch", {"model": "nope"})[0].status, 400)
         self.assertEqual(c.request("POST", "/api/model/switch", {"model": "b", "mode": "short"})[0].status, 400)
 

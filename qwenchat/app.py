@@ -12,12 +12,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from . import auth as auth_mod
+from . import phone as phone_mod
+from .ask import MAX_PROMPT_CHARS as MAX_ASK_CHARS, Ask
 from .auth import Auth
 from .db import TOOL_MODES, WEB_MODES, Store
 from . import context as context_mod
 from .gen import Generations, Upstream, calls_view
 from .model import Model
-from .search import Search
+from .phone import PhoneModels
+from .search import Search, SearchError
 from .tools import Tools
 
 MAX_BODY = 4 * 1024 * 1024
@@ -28,6 +31,9 @@ MAX_PROMPT_CHARS = 20_000
 MAX_QUEUED = 20  # messages that can wait in one chat for the reply in progress
 PROMPT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 HEARTBEAT = 15.0
+ASK_HEARTBEAT = 5.0  # shorter: a write is how the gateway learns that the phone that asked has gone away
+MAX_APPENDED = 400  # messages one request may add to a chat
+MAX_CALLS = 50  # tool calls kept of one reply written on the phone
 
 SECURITY_HEADERS = {
     "Content-Security-Policy": (
@@ -61,6 +67,7 @@ class App:
         self.tools = Tools(cfg, self.search)
         self.gens = Generations(self.store, self.upstream, cfg, self.tools)
         self.model = Model(cfg, self.upstream)
+        self.phone = PhoneModels(cfg)
         self.gens.model_gate = self.model.gate
         self.gens.model_effort = self.model.effort
 
@@ -749,6 +756,194 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
             if finished and not gen.events_after(seq, 0)[0]:
                 return
+
+    # ---- routes: a model that runs on the phone --------------------------------------------
+    @route("GET", "/api/phone-models")
+    def phone_models(self):
+        """The model files the app can download to run on the phone itself (phone.py)."""
+        self._json(200, self.app.phone.list())
+
+    @route("GET", "/api/phone-models/([a-z0-9][a-z0-9._-]{0,79})/file")
+    def phone_model_file(self, ident):
+        """One of those files. A Range header gets that part of it (206), so a download can go on where it broke off;
+        If-Range with the ETag of the earlier answer gets the whole file instead when the file has changed."""
+        found = self.app.phone.find(ident)
+        if found is None:
+            raise HttpError(404, "That model file is not on the server any more.")
+        entry, path, stat = found
+        if entry.get("error"):
+            raise HttpError(409, entry["error"])
+        size = stat.st_size
+        etag = '"' + (entry["sha256"] or f"{size}-{stat.st_mtime_ns}") + '"'
+        wanted = self.headers.get("Range")
+        if_range = self.headers.get("If-Range")
+        if if_range is not None and if_range.strip() != etag:
+            wanted = None
+        try:
+            span = phone_mod.byte_range(wanted, size)
+        except phone_mod.RangeError:
+            self._start(416, [("Content-Range", f"bytes */{size}"), ("Content-Length", "0"), ("Accept-Ranges", "bytes"),
+                              ("Cache-Control", "no-store")])
+            return
+        first, last = span or (0, size - 1)
+        try:
+            fh = open(path, "rb")
+        except OSError:
+            raise HttpError(404, "That model file is not on the server any more.") from None
+        with fh:
+            headers = [("Content-Type", "application/octet-stream"), ("Content-Length", str(last - first + 1)),
+                       ("Accept-Ranges", "bytes"), ("ETag", etag), ("Cache-Control", "no-store")]
+            if span:
+                headers.append(("Content-Range", f"bytes {first}-{last}/{size}"))
+            self._start(206 if span else 200, headers)
+            fh.seek(first)
+            left = last - first + 1
+            while left > 0:
+                chunk = fh.read(min(phone_mod.CHUNK, left))
+                if not chunk:  # the file got shorter: the client sees the short answer and tries again
+                    self.close_connection = True
+                    return
+                self.wfile.write(chunk)
+                left -= len(chunk)
+
+    @route("POST", "/api/ask")
+    def ask(self):
+        """One question for the model that runs here, from outside any chat (ask.py): the model on the phone asks
+        the bigger one for help. {"prompt": "...", "effort": "low"?}. The model is given the prompt and nothing
+        else, and nothing is stored. Answered as server-sent events that end with
+        {"t": "end", "status", "content", "error", "model", "stats"}; closing the connection stops the answer."""
+        body = self._body()
+        prompt, effort = body.get("prompt"), body.get("effort")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise HttpError(400, "Ask something.")
+        if len(prompt) > MAX_ASK_CHARS:
+            raise HttpError(413, "That is too long to ask.")
+        if effort is not None and (not isinstance(effort, str) or not re.fullmatch(r"[a-z]{1,16}", effort)):
+            raise HttpError(400, "Bad request.")
+        app = self.app
+        max_tokens = int(app.store.get_setting("max_output_tokens", app.cfg["max_output_tokens"]))
+        job = Ask(app.upstream, app.model, prompt.strip(), max_tokens, app.model.effort(effort) if effort else None)
+        try:
+            self.close_connection = True
+            self._start(200, [("Content-Type", "text/event-stream; charset=utf-8"), ("Cache-Control", "no-store"),
+                              ("X-Accel-Buffering", "no"), ("Connection", "close")])
+            while True:
+                event = job.next(ASK_HEARTBEAT)
+                if event is None:
+                    self.wfile.write(b": keep-alive\n\n")
+                else:
+                    self.wfile.write(f"data: {json.dumps(event, ensure_ascii=False, separators=(',', ':'))}\n\n".encode())
+                self.wfile.flush()
+                if event is not None and event["t"] == "end":
+                    return
+        finally:
+            job.stop()  # nothing to stop when it ended; when the phone went away, this ends the model's work on it
+
+    @route("POST", "/api/search")
+    def web_search(self):
+        """{"query": "..."}: one web search for a model that runs on the phone, which the app has already asked
+        the user about. Answers {"text": what the model reads, "results": [{"title", "url"}]}."""
+        query = self._body().get("query")
+        if not isinstance(query, str) or not query.strip():
+            raise HttpError(400, "Search for something.")
+        if not self.app.search.available:
+            raise HttpError(409, "Web search is not turned on on the server.")
+        try:
+            self._json(200, self.app.search.run(query))
+        except SearchError as exc:
+            raise HttpError(502, f"The search did not work: {exc}.") from None
+
+    @route("POST", "/api/chats/([A-Za-z0-9_-]{6,32})/append")
+    def chat_append(self, chat_id):
+        """Add messages that were written elsewhere: an exchange with the model on the phone, or a whole chat that
+        began on the phone. No reply is started.
+
+        {"messages": [{"role": "user", "content": "..."},
+                      {"role": "assistant", "content": "...", "reasoning": "...", "status": "done" | "stopped" | "error",
+                       "error": "...", "stats": {...}, "calls": [{"kind", "label", "query", "detail", "out", "error",
+                       "results": [{"title", "url"}]}]}]}
+        "replace_from": id    drop that message of the user's and all after it first
+        "regenerate": true    drop the replies at the end first
+
+        "calls" are the tools the phone's model used. They are kept to be shown; the model here is given the reply's
+        text only, since it has no such calls of its own to continue from.
+        """
+        chat = self._chat(chat_id)
+        body = self._body()
+        store, gens = self.app.store, self.app.gens
+        rows = body.get("messages")
+        if not isinstance(rows, list) or len(rows) > MAX_APPENDED:
+            raise HttpError(400, "Bad request.")
+        new = [self._appended(row) for row in rows]
+        if gens.get(chat_id) or gens.compact_state(chat_id)["running"]:
+            raise HttpError(409, "A reply is still being written in this chat.")
+        messages = store.list_messages(chat_id)
+        replace_from = body.get("replace_from")
+        if body.get("regenerate"):
+            while messages and messages[-1]["role"] == "assistant":
+                store.delete_messages_from(chat_id, messages.pop()["id"])
+        elif replace_from is not None:
+            if not any(m["id"] == replace_from and m["role"] == "user" for m in messages):
+                raise HttpError(404, "That message does not exist any more.")
+            store.delete_messages_from(chat_id, replace_from)
+            messages = [m for m in messages if m["id"] < replace_from]
+            if chat["compaction"] and replace_from <= chat["compaction"]["upto"]:
+                store.set_compaction(chat_id, None)
+        for message in new:
+            message_id = store.add_message(chat_id, message["role"], message["content"], message["status"])
+            if message["role"] == "assistant":
+                store.save_message(message_id, message["content"], message["reasoning"], message["status"],
+                                   message["error"], message["stats"])
+                store.save_searches(message_id, message["calls"])
+        first = next((m["content"] for m in new if m["role"] == "user"), None)
+        if not chat["title"] and not messages and first:
+            line = " ".join(first.split())
+            store.update_chat(chat_id, title=line[:60] + ("…" if len(line) > 60 else ""))
+        self._json(200, self._chat_view(store.get_chat(chat_id)))
+
+    @staticmethod
+    def _appended(row):
+        """One message of /append, checked and cut down to what is stored."""
+        if not isinstance(row, dict) or row.get("role") not in ("user", "assistant"):
+            raise HttpError(400, "Bad request.")
+        content = row.get("content", "")
+        if not isinstance(content, str) or len(content) > MAX_MESSAGE_CHARS:
+            raise HttpError(400, "Bad request.")
+        if row["role"] == "user":
+            if not content.strip():
+                raise HttpError(400, "A message of the user's is empty.")
+            return {"role": "user", "content": content, "status": "done"}
+        reasoning, error, status = row.get("reasoning") or "", row.get("error"), row.get("status") or "done"
+        if (not isinstance(reasoning, str) or len(reasoning) > MAX_MESSAGE_CHARS or status not in ("done", "stopped", "error")
+                or not (error is None or isinstance(error, str))):
+            raise HttpError(400, "Bad request.")
+        stats = {}
+        given = row.get("stats") if isinstance(row.get("stats"), dict) else {}
+        for key in ("tok_s", "prompt_tokens", "completion_tokens", "cached_tokens", "total_s", "think_s", "n_ctx", "tools"):
+            value = given.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                stats[key] = value
+        for key in ("finish", "model"):
+            if isinstance(given.get(key), str):
+                stats[key] = given[key][:80]
+        stats["by"] = "phone"  # the clients say so under the reply
+        calls = []
+        for call in (row.get("calls") if isinstance(row.get("calls"), list) else [])[:MAX_CALLS]:
+            if not isinstance(call, dict):
+                continue
+            kept = {"local": True, "id": f"phone{len(calls)}", "round": len(calls)}
+            for key, limit in (("kind", 24), ("label", 80), ("query", 400), ("detail", 4000), ("out", 4000), ("error", 300)):
+                if isinstance(call.get(key), str) and call[key]:
+                    kept[key] = call[key][:limit]
+            results = []
+            for result in (call.get("results") if isinstance(call.get("results"), list) else [])[:10]:
+                if isinstance(result, dict) and isinstance(result.get("url"), str) and result["url"].startswith(("http://", "https://")):
+                    results.append({"title": str(result.get("title") or result["url"])[:200], "url": result["url"][:2000]})
+            if results:
+                kept["results"] = results
+            calls.append(kept)
+        return {"role": "assistant", "content": content, "reasoning": reasoning, "status": status,
+                "error": error[:500] if error else None, "stats": stats, "calls": calls}
 
     # ---- routes: model ---------------------------------------------------------------------
     @route("GET", "/api/status")

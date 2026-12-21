@@ -247,7 +247,8 @@ def _squeeze(extras):
 def with_searches(content, searches):
     """An earlier reply as the model wrote it: each round of tool calls with its results, then the rest."""
     out, at, index = [], 0, 0
-    searches = searches or []
+    # (calls the model on the phone made while it wrote the reply there are shown, not given to this model)
+    searches = [s for s in searches or () if not s.get("local")]
     while index < len(searches):
         group = [s for s in searches[index:] if s.get("round") == searches[index].get("round")]
         index += len(group)

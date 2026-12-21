@@ -205,6 +205,13 @@ final class Ui {
         return String.format(java.util.Locale.US, "%,d", n);
     }
 
+    /** A size in bytes as people say it: "2.55 GB", "340 MB". */
+    static String bytes(long bytes) {
+        if (bytes >= 1000L * 1000 * 1000) return String.format(java.util.Locale.US, "%.2f GB", bytes / 1e9);
+        if (bytes >= 1000L * 1000) return Math.round(bytes / 1e6) + " MB";
+        return Math.max(0, Math.round(bytes / 1e3)) + " kB";
+    }
+
     static String shortCount(long n) {
         return n >= 1000 ? Math.round(n / 1024.0) + "k" : String.valueOf(n);
     }
