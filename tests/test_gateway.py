@@ -894,6 +894,30 @@ class WebSearchTest(Base, unittest.TestCase):
         self.assertNotIn("tools", self.upstream_requests()[-1])
         self.assertEqual(len(self.search.requests), count)
 
+    def test_a_line_written_before_a_call_is_taken_back_from_the_answer(self):
+        client = self.client()
+        chat = self.chat_with_search(client)
+        _, events = client.reply(chat, content="NARRATE SEARCH owls")
+        self.assertEqual(events[-1]["status"], "done", events[-1])
+        answer, thought = "", ""
+        for event in events:  # what a client that follows the reply ends up showing
+            if event["t"] == "c":
+                answer += event["d"]
+            elif event["t"] == "answer":
+                self.assertEqual(answer, "Looking that up now.")
+                answer = event["d"]
+            elif event["t"] == "r":
+                thought += event["d"]
+        _, view = client.request("GET", f"/api/chats/{chat}")
+        reply = view["messages"][-1]
+        self.assertEqual(answer, reply["content"])
+        self.assertTrue(answer.startswith("From the search:"), answer)
+        self.assertIn("Looking that up now.", thought)
+        self.assertEqual(thought, reply["reasoning"])
+        # the model is given the line back with its call, as it wrote it
+        step = self.upstream_requests()[-1]["messages"][-2]
+        self.assertEqual((step["role"], step["content"]), ("assistant", "Looking that up now."))
+
     def test_two_searches_in_one_reply(self):
         client = self.client()
         chat = self.chat_with_search(client)
@@ -1695,8 +1719,9 @@ if {broken!r}:
 if busy():
     print("port busy")
     sys.exit(1)
-proc = subprocess.Popen([sys.executable, {fake!r}, str(port), "4096"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        env=dict(os.environ, FAKE_MODEL_PATH={path!r}), start_new_session=True)
+context = {contexts!r}.get(sys.argv[1][2:] if sys.argv[1:] else "", 4096)
+proc = subprocess.Popen([sys.executable, {fake!r}, str(port), str(context)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        env=dict(os.environ, FAKE_MODEL_PATH={path!r}, **{env!r}), start_new_session=True)
 open(pidfile, "w").write(str(proc.pid))
 for _ in range(100):
     if busy():
@@ -1716,16 +1741,22 @@ class ModelSwitchTest(unittest.TestCase):
         base = Path(cls.tmp.name)
         cls.fake_port, cls.port = free_port(), free_port()
         models = {}
-        for name, path, broken, modes in (("a", "/models/alpha.gguf", False, ["short", "everyday"]),
-                                          ("b", "/models/beta.gguf", False, []),
-                                          ("broken", "/models/gamma.gguf", True, [])):
+        # a: its own context size for each mode, and thinking levels without "off" (like Muse Glimmer);
+        # b: no modes, and no "medium" (like Qwen4)
+        contexts = {"short": 4096, "everyday": 8192}
+        for name, path, broken, modes, efforts, rejected in (
+                ("a", "/models/alpha.gguf", False, ["short", "everyday"], "low,medium,high,xhigh", "minimal,max"),
+                ("b", "/models/beta.gguf", False, [], "low,high,xhigh", "minimal,medium,max"),
+                ("broken", "/models/gamma.gguf", True, [], "", "")):
             launcher = base / f"launch-{name}"
             launcher.write_text(LAUNCHER.format(pidfile=str(base / "server.pid"), broken=broken,
-                                                fake=str(ROOT / "tests/fake_llama.py"), path=path))
+                                                fake=str(ROOT / "tests/fake_llama.py"), path=path,
+                                                contexts=contexts if modes else {},
+                                                env={"FAKE_EFFORTS": efforts, "FAKE_EFFORTS_REJECTED": rejected}))
             launcher.chmod(0o755)
             models[name] = {"label": name.upper(), "launcher": str(launcher), "modes": modes,
                             "match": path.split("/")[-1].split(".")[0]}
-        models["a"]["default_mode"] = "everyday"
+        models["a"].update(default_mode="everyday", contexts=contexts, efforts={"none": "low"})
         env = dict(os.environ, QWEN_CHAT_CONFIG=str(base / "none.json"), QWEN_CHAT_DATA_DIR=str(base / "data"),
                    QWEN_CHAT_LISTEN_PORT=str(cls.port), QWEN_CHAT_UPSTREAM=f"http://127.0.0.1:{cls.fake_port}",
                    QWEN_CHAT_COOKIE_SECURE="0", QWEN_CHAT_MODEL_CONTROL="1", QWEN_CHAT_MODELS=json.dumps(models))
@@ -1771,6 +1802,12 @@ class ModelSwitchTest(unittest.TestCase):
 
         st = self.switch("a")
         self.assertEqual((st["model"], st["state"]), ("a", "ready"))
+        self.assertEqual(st["mode"], "everyday")  # told by the context size the model's own mode starts it with
+        resp, _ = c.request("POST", "/api/model/switch", {"model": "a", "mode": "short"})
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(self.settle()["mode"], "short")
+        resp, st = c.request("POST", "/api/model/switch", {"model": "a", "mode": "short"})
+        self.assertEqual((resp.status, st["mode"], bool(st.get("switching"))), (200, "short", False))  # runs as asked
         st = self.switch("b")
         self.assertEqual((st["model"], st["state"], st["job"]["action"], st["job"]["code"]), ("b", "ready", "switch", 0))
         self.assertIsNone(st["mode"])  # b has no modes even though its context size could be a mode's
@@ -1800,6 +1837,27 @@ class ModelSwitchTest(unittest.TestCase):
         _, st = c.request("GET", "/api/models")
         self.assertEqual(st["model"], "a")
         self.assertEqual(c.request("POST", f"/api/chats/{chat}/send", {"content": "x", "model": "zzz"})[0].status, 400)
+
+    def test_4_a_thinking_level_the_model_lacks_becomes_one_it_has(self):
+        c = self.c
+
+        def sent_for(effort):
+            _, view = c.request("POST", "/api/chats")
+            chat = view["chat"]["id"]
+            self.assertEqual(c.request("PATCH", f"/api/chats/{chat}", {"effort": effort})[0].status, 200)
+            self.assertEqual(c.request("POST", f"/api/chats/{chat}/send", {"content": "hello"})[0].status, 200)
+            end = list(c.events(chat))[-1]
+            self.assertEqual((end["status"], end.get("error")), ("done", None))
+            conn = http.client.HTTPConnection("127.0.0.1", self.fake_port, timeout=5)
+            conn.request("GET", "/_requests")
+            requests = json.loads(conn.getresponse().read())
+            conn.close()
+            return requests[-1].get("reasoning_effort")
+
+        self.switch("a")  # low, medium, high, xhigh; "none" is sent as "low" (its "efforts" in the config)
+        self.assertEqual([sent_for(e) for e in ("none", "minimal", "medium", "max")], ["low", "low", "medium", "xhigh"])
+        self.switch("b")  # low, high, xhigh: a chat set to medium on the other model still gets an answer
+        self.assertEqual([sent_for(e) for e in ("none", "medium", "high", "max")], ["none", "high", "high", "xhigh"])
 
     def test_3_a_reply_during_a_switch_waits_for_it(self):
         c = self.c

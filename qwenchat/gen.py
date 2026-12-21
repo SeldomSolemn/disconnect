@@ -24,6 +24,12 @@ SQUEEZED_CHARS = 400  # what is kept of an older tool result when a reply's own 
 WRAP_UP = ("[From the app: there is no room left for more tool calls in this reply. "
            "Write your final answer now, from what you found above.]")
 THINK_TAGS = re.compile(r"</?think(?:ing)?>")  # tags the model sometimes writes into its answer
+# When a reply with tools begins, this share of the window is kept free for its calls and their results: a
+# conversation closer to the limit gets its notes before the reply starts rather than in the middle of it.
+REPLY_ROOM = 0.125
+# When messages have to be left out without notes, they go down to this share of the room, so that the next
+# requests fit as they are and the model's cache of the conversation stays valid (see fit_to_context).
+TRIM_TO = 0.75
 # Tool calls of any kind in one reply, and the times the model is asked to go on, are held to the config's
 # max_tool_calls: a stop for a model going in circles, set high enough for real work on a folder of files.
 
@@ -164,12 +170,17 @@ def with_attachments(content, attachments):
     return "\n\n".join(parts)
 
 
-def fit_to_context(messages, budget_tokens, chars_per_token):
+def fit_to_context(messages, budget_tokens, chars_per_token, start=None, target=None):
     """Drop the oldest messages until the estimate fits.
 
     The latest user message and all that follows it (the reply's own tool calls and their results) are
     never dropped: a tool loop that loses its question starts over at every step. A tool-call turn that is
     dropped takes its results with it, and the history never starts with the model's half of an exchange.
+
+    start: the first message kept the last time messages were left out. When it is still there, everything
+    before it goes first, so the front of what is sent stays the same from one request to the next (llama-server
+    reads a prompt again from where it first differs). target: when more has to go, drop down to this many
+    tokens instead of to just under the budget, so this happens seldom rather than at every request.
 
     Returns (kept, number_dropped).
     """
@@ -180,6 +191,12 @@ def fit_to_context(messages, budget_tokens, chars_per_token):
     head, tail = list(messages[:max(0, last_user)]), list(messages[max(0, last_user):])
     total = sum(cost(m) for m in head) + sum(cost(m) for m in tail)
     dropped = 0
+    cut = next((i for i, m in enumerate(head) if m == start), 0) if start is not None else 0
+    if cut and head[cut].get("role") not in ("assistant", "tool"):
+        total -= sum(cost(m) for m in head[:cut])
+        dropped, head = cut, head[cut:]
+    if total > budget_tokens and target is not None:
+        budget_tokens = min(budget_tokens, target)
     while head and total > budget_tokens:
         total -= cost(head.pop(0))
         dropped += 1
@@ -235,7 +252,12 @@ def with_searches(content, searches):
         group = [s for s in searches[index:] if s.get("round") == searches[index].get("round")]
         index += len(group)
         upto = max(at, min(len(content), int(group[0].get("at") or 0)))
-        out.append(_call_message(content[at:upto], group))
+        if "said" in group[0] or "thought" in group[0]:
+            # stored with the step (_search_each): what the model was given of it while the reply was written,
+            # so the next request starts with exactly what llama-server has already read
+            out.append(_call_message(group[0].get("said") or "", group, group[0].get("thought") or ""))
+        else:  # a reply stored before steps were kept
+            out.append(_call_message(content[at:upto], group))
         out.extend({"role": "tool", "tool_call_id": s["id"], "content": s.get("text") or ""} for s in group)
         at = upto
     if content[at:].strip():
@@ -485,6 +507,9 @@ class Generation:
         if tools:
             payload["tools"] = tools
         effort = self.chat.get("effort")
+        fit = getattr(self.manager, "model_effort", None)
+        if effort and fit is not None:
+            effort = fit(effort)  # a level the running model does not have becomes one it has (model.py)
         if effort:
             payload["reasoning_effort"] = effort
         return payload
@@ -511,7 +536,7 @@ class Generation:
         extras = []  # this reply's own searches and their results
         final = False  # no room for more calls: the model is asked for its answer, with tools off
         for round_no in range(max(1, int(self.manager.cfg.get("max_tool_calls") or 300))):
-            groups, fits = self._make_room(groups, extras, system, tools, ratio, max_out)
+            groups, fits = self._make_room(groups, extras, system, tools, ratio, max_out, ahead=round_no == 0 and bool(tools))
             if extras and not fits:
                 extras, fits, final = self._room_for_calls(groups, extras, system, tools, ratio, max_out)
             said_from = sum(len(piece) for piece in self.content)
@@ -542,11 +567,18 @@ class Generation:
 
     def _set_aside(self, said_from):
         """What the model wrote along with its tool calls is a step, not the answer: it moves to the thinking
-        (and stays in what the model is given of this reply). Returns it."""
+        (and stays in what the model is given of this reply). Returns it.
+
+        A client that follows the reply has shown that text as part of the answer; the "answer" event gives
+        it the answer as it now stands, in place of what it has shown.
+        """
         with self.cond:
             text = "".join(self.content)
             said = clean_answer(text[said_from:]).strip()
             self.content = [text[:said_from]] if said_from else []
+            if len(text) > said_from:
+                self.events.append({"t": "answer", "d": text[:said_from]})
+                self.cond.notify_all()
             if said:
                 piece = ("\n\n" if self.reasoning and not self.reasoning[-1].endswith("\n\n") else "") + said + "\n\n"
                 self.reasoning.append(piece)
@@ -598,6 +630,8 @@ class Generation:
                 args = "{}"
             entry = {"id": f"call_{index + 1}", "round": round_no, "at": at, "fn": str(call["name"])[:64], "args": args,
                      "kind": plan.kind, "label": plan.label, "query": plan.query, "detail": plan.detail, "results": []}
+            if not done:  # the first call of a round keeps the step as the model is given it (with_searches)
+                entry["said"], entry["thought"] = said, thought
             shown = {"kind": plan.kind, "label": plan.label}
             if plan.detail:
                 shown["detail"] = plan.detail
@@ -666,8 +700,11 @@ class Generation:
         return [_call_message(said, done, thought)] + [{"role": "tool", "tool_call_id": e["id"], "content": e["text"]} for e in done]
 
     # ---- compaction (compact.py says what and why) -------------------------------------------
-    def _make_room(self, groups, extras, system, tools, ratio, max_out):
+    def _make_room(self, groups, extras, system, tools, ratio, max_out, ahead=False):
         """Before a request: if the conversation has outgrown the window, notes take the place of its older part.
+
+        ahead: a reply with tools is about to begin; REPLY_ROOM of the window is to stay free for its calls, so
+        that the notes are written now and not halfway through the reply.
 
         Returns the messages to send and whether they are known to fit as they are.
         """
@@ -677,14 +714,14 @@ class Generation:
             return groups, False
         budget = self._budget(n_ctx, max_out)
         size = self._size(self._messages(groups) + extras, system, tools, ratio)
-        if size <= budget:
+        if size <= budget - (int(n_ctx * REPLY_ROOM) if ahead else 0):
             return groups, True
         try:
             groups = self._compact(groups, extras, system, tools, ratio, n_ctx, budget, size)
             return groups, self.compaction["after"] <= budget
         except UpstreamError:
             self.no_compact = True  # the request then leaves out the oldest messages, as without compaction
-            return groups, False
+            return groups, size <= budget
 
     def _compact(self, groups, extras, system, tools, ratio, n_ctx, budget, size, focus=None, force=False):
         """Has the model write notes on the older messages and stores them. Returns the messages that stay."""
@@ -702,6 +739,10 @@ class Generation:
         # the notes themselves: half of that room at most (the rest is for thinking), and an eighth of a prompt
         words = max(150, int(min(room // 2, budget // 8) * 0.6) // 50 * 50)
         ask = {"role": "user", "content": compact_mod.request_text(self.manager.cfg, bool(self.compaction), focus, words)}
+        if size + len(ask["content"]) / 2 + 64 + room <= n_ctx:
+            # the whole conversation as it was last sent, with the request added: llama-server has all of it
+            # already and only writes (asking for notes on the older part alone made it read that part again)
+            old = messages
         need = self._size(old + [ask], system, tools, ratio)
         if need + room > n_ctx:
             # the request for the notes has to fit as well: the oldest messages go, but never earlier notes
@@ -790,7 +831,10 @@ class Generation:
             if n_ctx and not (fits and attempt == 0):
                 reserve = min(max_out, n_ctx // 4) + 512
                 budget = (n_ctx - reserve) * shrink - len(system) / ratio
-                kept, dropped = fit_to_context(messages, budget, ratio)
+                marks = self.manager.trim_marks
+                kept, dropped = fit_to_context(messages, budget, ratio, marks.get(self.chat_id), TRIM_TO * budget)
+                if dropped and kept:
+                    marks[self.chat_id] = kept[0]
             payload = self._request(kept, system, tools, max_out)
             payload["return_progress"] = True
             if final and tools:
@@ -1020,6 +1064,8 @@ class Generations:
         self.compacting = {}  # chat id -> the worker writing notes because the user asked for them
         self.compact_errors = {}  # chat id -> why the last such request did not work
         self.model_gate = None  # Model.gate, set by the app: replies wait for a switch of the model
+        self.model_effort = None  # Model.effort, set by the app: the chat's thinking level as the running model takes it
+        self.trim_marks = {}  # chat id -> the first message kept when messages last had to be left out
 
     def auto_compact(self):
         return bool(self.store.get_setting("compact", True))

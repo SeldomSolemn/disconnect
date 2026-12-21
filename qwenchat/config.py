@@ -23,7 +23,9 @@ DEFAULTS = {
     "modes": ["short", "everyday", "desk", "full"],
     # several models to choose from, one running at a time on the upstream port (model.py); empty: the one
     # launcher above. id -> {"label": "...", "launcher": "path", "modes": [...], "default_mode": "...",
-    # "match": "a piece of the model file's path that tells this model apart"}
+    # "match": "a piece of the model file's path that tells this model apart"} and, when needed,
+    # "contexts": {"mode": context size it starts the model with} (how the running mode is told; without it
+    # the sizes of qwen-stack's modes), "efforts": {"thinking level": "the level this model is sent instead"}
     "models": {},
     # cookies are marked Secure; only turn this off for tests over plain http
     "cookie_secure": True,

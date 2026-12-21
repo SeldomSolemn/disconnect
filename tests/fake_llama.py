@@ -13,12 +13,15 @@ What it answers depends on words in the last user message:
     RUNPY    (with tools) calls run_code with the rest of the message as a Python script; RUNSH: as a shell script
     USESKILL (with tools) calls load_skill with the word after it
     CALL     (with tools) "CALL name {json}" calls that tool with those arguments
+    NARRATE  along with one of the calls above: a line of text is written before the call
              each of these three makes one call, then answers from what came back
 A request whose tools have a "pattern" in their parameters is refused, the way a model server refuses
 parameters it cannot turn into a grammar.
     anything else: a short echo
 It rejects prompts that are longer than n_ctx (estimated as characters / 3) the way llama-server does.
 GET /_requests returns the chat requests it has received.
+FAKE_EFFORTS and FAKE_EFFORTS_REJECTED (comma-separated) are the thinking levels its template has and
+refuses; a request for a refused one is answered with an error, as llama-server does.
 """
 
 import json
@@ -112,6 +115,10 @@ Done.
 """
 
 
+EFFORTS = [x for x in os.environ.get("FAKE_EFFORTS", "low,medium,high,xhigh").split(",") if x]
+REJECTED = [x for x in os.environ.get("FAKE_EFFORTS_REJECTED", "").split(",") if x]
+
+
 class State:
     n_ctx = 32768
     requests = []
@@ -155,7 +162,7 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/props":
             self._json(200, {
                 "default_generation_settings": {"n_ctx": State.n_ctx},
-                "chat_template_caps": {"reasoning_effort_levels": ["low", "medium", "high", "xhigh"]},
+                "chat_template_caps": {"reasoning_effort_levels": EFFORTS, "reasoning_effort_rejected": REJECTED},
                 "is_sleeping": State.sleeping,
                 "model_path": os.environ.get("FAKE_MODEL_PATH", ""),
             })
@@ -187,6 +194,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         State.requests.append(body)
         del State.requests[:-50]
+        if body.get("reasoning_effort") in REJECTED:
+            self._json(400, {"error": {"code": 400, "type": "invalid_request_error",
+                                       "message": f"reasoning_effort \"{body['reasoning_effort']}\" is not supported "
+                                                  "by the chat template"}})
+            return
         if '"pattern"' in json.dumps(body.get("tools") or []):
             self._json(400, {"error": {"code": 400, "type": "invalid_request_error",
                                        "message": "failed to build a grammar from the tool parameters"}})
@@ -238,7 +250,8 @@ class Handler(BaseHTTPRequestHandler):
                 answer = pieces(f"## Goal\nNotes ({again}messages: {len(messages) - 1}, focus: {focus}, "
                                 f"effort: {effort}, tool_choice: {body.get('tool_choice')}). " + "Kept detail. " * 6)
         elif call:
-            answer = []
+            # NARRATE: a line to the user before the call, as some models write one
+            answer = pieces("Looking that up now.") if "NARRATE" in last else []
         elif results:
             what = "tool" if other else "search"
             answer = pieces(f"From the {what}: {messages[-1]['content'][:400 if other else 160]} (messages: {len(messages)})")

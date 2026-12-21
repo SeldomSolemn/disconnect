@@ -16,7 +16,10 @@ import threading
 import time
 from pathlib import Path
 
+# the launcher's modes by the context size they start the model with; a model in "models" can name its own
+# ("contexts"), which come first
 MODE_BY_CONTEXT = {32768: "short", 73728: "everyday", 145408: "desk", 131072: "full"}
+EFFORT_ORDER = ("minimal", "low", "medium", "high", "xhigh", "max")  # thinking levels, the weakest first
 OUTPUT_KEEP = 6000
 READY_LIMIT = 300  # seconds a started model may take to answer /health before the start counts as failed
 STOP_LIMIT = 45    # seconds the old server may take to leave the port
@@ -57,17 +60,50 @@ def llama_servers(port=None):
     return sorted(found)
 
 
+def fit_effort(wanted, levels, rejected, table=None):
+    """The thinking level to ask a model for when the chat is set to `wanted`.
+
+    Models differ in the levels they have, and a chat keeps its level when the model is switched.
+    table: the model's "efforts" in the config, a level -> what this model is sent in its place.
+    Without an entry there, a level the model's template refuses (llama-server answers such a request
+    with an error) becomes the nearest one the model has, the stronger of two that are equally near.
+    Everything else is sent as it is.
+    """
+    if not wanted:
+        return wanted
+    if table and wanted in table:
+        return table[wanted]
+    if wanted not in rejected or wanted not in EFFORT_ORDER:
+        return wanted
+    have = [level for level in levels if level in EFFORT_ORDER]
+    if not have:
+        return wanted
+    at = EFFORT_ORDER.index(wanted)
+    return min(have, key=lambda level: (abs(EFFORT_ORDER.index(level) - at), -EFFORT_ORDER.index(level)))
+
+
+def _contexts(spec, modes):
+    """{context size: mode} from a model's "contexts" ({mode: context size}) in the config."""
+    out = {}
+    given = spec.get("contexts")
+    for mode, size in (given.items() if isinstance(given, dict) else ()):
+        if str(mode) in modes and isinstance(size, int) and not isinstance(size, bool):
+            out[size] = str(mode)
+    return out
+
+
 def model_list(cfg):
     """The models to choose from. Without "models" in the config: the one launcher and its modes."""
     models = cfg.get("models") or {}
     if not models:
         return [{"id": "default", "label": "", "launcher": cfg["launcher"], "modes": list(cfg["modes"]),
-                 "default_mode": None, "match": ""}]
+                 "default_mode": None, "match": "", "contexts": {}, "efforts": {}}]
     out = []
     for key, spec in models.items():
         spec = spec or {}
         modes = [str(mode) for mode in spec.get("modes") or []]
         default = spec.get("default_mode")
+        efforts = spec.get("efforts")
         out.append({
             "id": str(key),
             "label": str(spec.get("label") or key),
@@ -76,6 +112,11 @@ def model_list(cfg):
             "default_mode": default if default in modes else (modes[0] if modes else None),
             # a piece of the model file's path that tells this model apart (llama-server /props model_path)
             "match": str(spec.get("match") or ""),
+            # the context size each mode starts the model with, by which the running mode is told
+            "contexts": _contexts(spec, modes),
+            # thinking levels this model is sent another level for (fit_effort)
+            "efforts": {str(level): str(sent) for level, sent in efforts.items() if sent}
+                       if isinstance(efforts, dict) else {},
         })
     return out
 
@@ -138,7 +179,7 @@ class Model:
             n_ctx = settings.get("n_ctx")
             if n_ctx:
                 out["n_ctx"] = n_ctx
-                mode = MODE_BY_CONTEXT.get(n_ctx)
+                mode = (self.by_id[active]["contexts"].get(n_ctx) if active else None) or MODE_BY_CONTEXT.get(n_ctx)
                 if active and mode not in self.by_id[active]["modes"]:
                     mode = None  # a model without modes that happens to have a mode's context size
                 out["mode"] = mode
@@ -169,6 +210,18 @@ class Model:
                     out["state"] = "starting"  # the old model may still answer while it is being stopped
                     out["switching"] = True
         return out
+
+    def effort(self, wanted):
+        """What a reply sends as its thinking level: the chat's, fitted to the model that runs (fit_effort)."""
+        if not wanted:
+            return wanted
+        props = self.upstream.props() or {}
+        caps = props.get("chat_template_caps") or {}
+        active = self._identify(props)
+        levels, rejected = caps.get("reasoning_effort_levels"), caps.get("reasoning_effort_rejected")
+        return fit_effort(wanted, levels if isinstance(levels, list) else [],
+                          rejected if isinstance(rejected, list) else [],
+                          self.by_id[active]["efforts"] if active else None)
 
     def is_switching(self):
         with self.lock:

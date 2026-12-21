@@ -62,6 +62,7 @@ class App:
         self.gens = Generations(self.store, self.upstream, cfg, self.tools)
         self.model = Model(cfg, self.upstream)
         self.gens.model_gate = self.model.gate
+        self.gens.model_effort = self.model.effort
 
     def close(self):
         self.gens.stop_all()

@@ -915,6 +915,13 @@ public final class MainActivity extends Activity implements MessageView.Host {
                 paintLive();
                 queueRender();
                 return false;
+            case "answer":
+                // a line the model wrote before a tool call was a step, not the answer: the answer as it now stands
+                l.content.setLength(0);
+                l.content.append(event.optString("d"));
+                paintLive();
+                queueRender();
+                return false;
             case "r": {
                 String delta = event.optString("d");
                 if (l.thinkStart == 0) l.thinkStart = now;
