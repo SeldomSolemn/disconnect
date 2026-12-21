@@ -23,6 +23,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -88,6 +89,7 @@ final class Phone {
     private final ExecutorService worker = Executors.newSingleThreadExecutor(); // whatever uses the model, one at a time
     private final ExecutorService io = Executors.newCachedThreadPool();
     private volatile Reply reply;
+    private final AtomicInteger warmGen = new AtomicInteger();
     /** Chats of the server that went on as chats on the phone because the server could not be reached: old id, new id. */
     private final Map<String, String> moved = new ConcurrentHashMap<>();
     /** The tools that no longer ask in a chat ("Always in this chat"), and from which message a chat is given to the model. */
@@ -157,6 +159,7 @@ final class Phone {
 
     void setThinking(boolean on) {
         sp.edit().putBoolean("thinking", on).apply();
+        scheduleWarm();
     }
 
     /** "off", "ask" or "allow". */
@@ -172,6 +175,7 @@ final class Phone {
 
     void setToolMode(String key, String mode) {
         sp.edit().putString("tool." + key, mode).apply();
+        scheduleWarm();
     }
 
     /** Whether a text message is sent by the app itself, once Android allows that, instead of being written into the messaging app. */
@@ -200,7 +204,10 @@ final class Phone {
 
     /** Your general instructions as the server keeps them, remembered so that they also apply with no connection. */
     void rememberInstructions(String text) {
-        sp.edit().putString("instructions", text == null ? "" : text).apply();
+        String clean = text == null ? "" : text;
+        if (clean.equals(sp.getString("instructions", ""))) return;
+        sp.edit().putString("instructions", clean).apply();
+        scheduleWarm();
     }
 
     private void notifyChanged() {
@@ -253,23 +260,60 @@ final class Phone {
         PhoneService.asks(app, r.chatId, title, "ask".equals(asking.optString("state")));
     }
 
+    /** Cancels any pending or in-flight background prefix pre-warm so user work runs immediately. */
+    private void cancelWarm() {
+        warmGen.incrementAndGet();
+        LocalLlama.cancelWarm();
+    }
+
+    /** Tools currently offered to the phone model for a new chat. */
+    private JSONArray offeredTools() {
+        JSONArray out = new JSONArray();
+        for (String[] one : TOOLS) {
+            String key = one[0];
+            if ("off".equals(toolMode(key))) continue;
+            if ("web".equals(key) && !(serverReachable && webAvailable)) continue;
+            if ("desktop".equals(key) && !(serverReachable && desktopReady)) continue;
+            JSONObject tool = PhoneActions.offered(key); // none for the clock: the time comes with your messages
+            if (tool != null) out.put(tool);
+        }
+        return out;
+    }
+
+    /** Pre-warms the default system + tools prefix on the worker while idle so turn 1 starts immediately. */
+    private void scheduleWarm() {
+        if (!available() || !loaded() || reply != null || loading != null || stopLoad) return;
+        int gen = warmGen.incrementAndGet();
+        LocalLlama.cancelWarm();
+        worker.execute(() -> {
+            if (gen != warmGen.get() || reply != null || stopLoad || !loaded()) return;
+            String system = sp.getString("instructions", "").trim();
+            JSONArray tools = offeredTools();
+            String toolsJson = tools.length() > 0 ? tools.toString() : "";
+            LocalLlama.warm(system, toolsJson, thinking());
+        });
+    }
+
     /** Loads the chosen model now, without waiting for the first message. */
     void load() {
         PhoneModels.Entry entry = models.active();
         if (entry == null || !available() || loading != null) return;
+        cancelWarm();
         loading = entry.id;
         loadError = null;
         notifyChanged();
         PhoneService.start(app);
         worker.execute(() -> {
+            String err = null;
             if (stopLoad) { // "Unload" came before this began: its turn is next
                 loading = null;
                 notifyChanged();
             } else {
                 LocalLlama.resume();
-                ensureLoaded();
+                err = ensureLoaded();
             }
             PhoneService.update(app);
+            if (err == null && !stopLoad && reply == null) scheduleWarm();
         });
     }
 
@@ -278,6 +322,7 @@ final class Phone {
         Reply r = reply;
         if (r != null) r.stop();
         stopLoad = true;
+        cancelWarm();
         LocalLlama.cancel(); // a load in progress gives up
         worker.execute(() -> {
             if (available()) LocalLlama.unload();
@@ -597,6 +642,7 @@ final class Phone {
             r = new Reply(id, local, data, user, assistant, flags);
             reply = r;
         }
+        cancelWarm();
         PhoneService.start(app);
         notifyChanged();
         worker.execute(r::run);
@@ -826,16 +872,7 @@ final class Phone {
          * that cannot work right now: the model reads every one of them before its first word.
          */
         private JSONArray tools() {
-            JSONArray out = new JSONArray();
-            for (String[] one : TOOLS) {
-                String key = one[0];
-                if ("off".equals(toolMode(key))) continue;
-                if ("web".equals(key) && !(serverReachable && webAvailable)) continue;
-                if ("desktop".equals(key) && !(serverReachable && desktopReady)) continue;
-                JSONObject tool = PhoneActions.offered(key); // none for the clock: the time comes with your messages
-                if (tool != null) out.put(tool);
-            }
-            return out;
+            return offeredTools();
         }
 
         private JSONArray joined(String system, JSONArray history, JSONArray steps) {

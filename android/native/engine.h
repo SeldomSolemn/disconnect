@@ -63,6 +63,13 @@ std::string chat(const std::string & messages, const std::string & tools, bool e
 // The prompt chat() would send for these messages, and its length: {"prompt", "tokens"} or {"error"}.
 std::string apply_template(const std::string & messages, const std::string & tools, bool enable_thinking);
 
+// Pre-warms the exact system + tools prefix before the first user message and keeps a RAM snapshot of
+// sequence 0 right after that prefix so every new chat skips re-reading it. Non-blocking if the engine is
+// busy; cancel_warm() aborts an in-flight warm() without affecting normal cancel()/resume() state.
+// Returns {"ok", "tokens", "cached", "saved", "state_bytes", "ms"} (or {"ok": false, ...}).
+std::string warm(const std::string & system, const std::string & tools, bool enable_thinking);
+void cancel_warm();
+
 // Ends the load or generation in progress as soon as it can stop, and holds: a load(), generate() or chat() that
 // is called afterwards gives up at once ("Stopped." / "cancelled"), until resume(). That way a stop that arrives
 // just before the call it was meant for is not lost. unload() ends with the slate clean.

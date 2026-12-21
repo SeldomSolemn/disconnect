@@ -113,6 +113,14 @@ JNIEXPORT jbyteArray JNICALL Java_local_qwenchat_LocalLlama_nativeTemplate(JNIEn
     return bytes_of(env, disconnect::apply_template(text_of(env, messages), text_of(env, tools), thinking == JNI_TRUE));
 }
 
+JNIEXPORT jbyteArray JNICALL Java_local_qwenchat_LocalLlama_nativeWarm(JNIEnv * env, jclass, jbyteArray system, jbyteArray tools, jboolean thinking) {
+    return bytes_of(env, disconnect::warm(text_of(env, system), text_of(env, tools), thinking == JNI_TRUE));
+}
+
+JNIEXPORT void JNICALL Java_local_qwenchat_LocalLlama_nativeCancelWarm(JNIEnv *, jclass) {
+    disconnect::cancel_warm();
+}
+
 JNIEXPORT void JNICALL Java_local_qwenchat_LocalLlama_nativeCancel(JNIEnv *, jclass) {
     disconnect::cancel();
 }

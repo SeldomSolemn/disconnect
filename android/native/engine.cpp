@@ -50,8 +50,11 @@ constexpr int FEED_EVERY_MS = 40;  // how often the output is read back into ans
 
 std::mutex        g_run;  // held by load, unload, generate and chat for as long as they take
 std::mutex        g_info; // guards g_facts and g_last_error
-std::atomic<bool> g_cancel{false}; // set by cancel(); load(), generate() and chat() never clear it, resume() does
-std::atomic<bool> g_busy{false};
+std::atomic<bool>     g_cancel{false}; // set by cancel(); load(), generate() and chat() never clear it, resume() does
+std::atomic<bool>     g_busy{false};
+std::atomic<bool>     g_warming{false};
+std::atomic<uint64_t> g_warm_seq{0};
+std::atomic<uint64_t> g_warm_at{0};
 
 llama_model *             g_model = nullptr;
 llama_context *           g_ctx   = nullptr;
@@ -79,6 +82,18 @@ struct kept_state {
     std::vector<uint8_t> data;
 };
 std::vector<kept_state> g_kept; // in the order of `at`
+
+// RAM snapshot of the system-prompt + tools prefix (sequence 0, full state) so a brand-new chat restores it
+// in milliseconds instead of re-reading ~500 tokens on CPU — especially on hybrid recurrent/conv models
+// (LFM2.5, Qwen3.5) whose context cannot truncate mid-sequence.
+constexpr size_t PREFIX_MAX_BYTES = 96u << 20; // 96 MiB cap (fits 4B hybrid recurrent state + 12 tools)
+constexpr size_t WARM_BATCH       = 128;       // smaller chunks during background pre-warm for quick cancellation
+
+struct prefix_state {
+    llama_tokens         tokens;
+    std::vector<uint8_t> data;
+};
+prefix_state g_prefix;
 
 struct facts {
     bool        loaded = false, has_template = false, thinking = false;
@@ -116,6 +131,11 @@ struct busy_guard {
     ~busy_guard() { g_busy = false; }
 };
 
+struct warm_guard {
+    warm_guard() { g_warming = true; }
+    ~warm_guard() { g_warming = false; }
+};
+
 void on_log(enum ggml_log_level level, const char * text, void * /* user */) {
     if (level != GGML_LOG_LEVEL_ERROR && level != GGML_LOG_LEVEL_WARN) {
         return;
@@ -137,8 +157,12 @@ void on_log(enum ggml_log_level level, const char * text, void * /* user */) {
 #endif
 }
 
+bool warm_aborted() {
+    return g_cancel.load() || g_warm_seq.load() != g_warm_at.load();
+}
+
 bool abort_wanted(void * /* user */) {
-    return g_cancel.load();
+    return g_cancel.load() || (g_warming.load() && g_warm_seq.load() != g_warm_at.load());
 }
 
 double ms_since(std::chrono::steady_clock::time_point start) {
@@ -241,6 +265,51 @@ size_t back_to_kept(size_t limit) {
         return 0;
     }
     return llama_memory_seq_rm(llama_get_memory(g_ctx), 0, (llama_pos) k.at, -1) ? k.at : 0;
+}
+
+// Saves a full sequence-0 snapshot right after evaluating the system + tools prefix tokens.
+bool save_prefix(const llama_tokens & tokens) {
+    if (tokens.empty() || g_ctx == nullptr) {
+        return false;
+    }
+    try {
+        const size_t size = llama_state_seq_get_size(g_ctx, 0);
+        if (size == 0 || size > PREFIX_MAX_BYTES) {
+            return false;
+        }
+        std::vector<uint8_t> buf(size);
+        if (llama_state_seq_get_data(g_ctx, buf.data(), size, 0) != size) {
+            return false;
+        }
+        g_prefix.tokens = tokens;
+        g_prefix.data   = std::move(buf);
+        return true;
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
+// Restores g_prefix into sequence 0 when prompt begins with it and g_prefix beats keep.
+size_t restore_prefix(const llama_tokens & prompt, size_t keep) {
+    if (g_prefix.data.empty() || g_prefix.tokens.size() <= keep || g_prefix.tokens.size() >= prompt.size()) {
+        return keep;
+    }
+    if (!std::equal(g_prefix.tokens.begin(), g_prefix.tokens.end(), prompt.begin())) {
+        return keep;
+    }
+    forget_context();
+    size_t got = 0;
+    try {
+        got = llama_state_seq_set_data(g_ctx, g_prefix.data.data(), g_prefix.data.size(), 0);
+    } catch (const std::exception &) {
+        got = 0;
+    }
+    if (got > 0) {
+        g_cached = g_prefix.tokens;
+        return g_prefix.tokens.size();
+    }
+    forget_context();
+    return 0;
 }
 
 // After a step that failed. llama.cpp takes the step back out of the memory when it was only refused (1) or
@@ -471,7 +540,7 @@ struct outcome {
 // tokens the next prompt of the same conversation will begin with for certain (the messages, without what the
 // template puts in front of the reply), or 0 when that is not known. It is where the state is kept; `turn`: the
 // last of those messages is the user's.
-bool read_prompt(const llama_tokens & prompt, size_t mark, bool turn, outcome & out) {
+bool read_prompt(const llama_tokens & prompt, size_t mark, bool turn, size_t prefix_mark, outcome & out) {
     const int n_ctx = (int) llama_n_ctx(g_ctx);
     out.prompt_tokens = (int) prompt.size();
     if (prompt.empty()) {
@@ -507,12 +576,17 @@ bool read_prompt(const llama_tokens & prompt, size_t mark, bool turn, outcome & 
         }
     }
     g_cached.resize(keep);
+    keep = restore_prefix(prompt, keep);
     out.cached_tokens = (int) keep;
-    const bool   keeping = !g_partial && mark > keep && mark < prompt.size();
-    const size_t step    = std::max<size_t>(1, llama_n_batch(g_ctx));
-    const auto   started = std::chrono::steady_clock::now();
+    const bool   saving_prefix = prefix_mark > keep && prefix_mark < prompt.size();
+    const bool   keeping       = !g_partial && mark > keep && mark < prompt.size();
+    const size_t step          = std::max<size_t>(1, llama_n_batch(g_ctx));
+    const auto   started       = std::chrono::steady_clock::now();
     for (size_t at = keep; at < prompt.size();) {
         size_t n = std::min(step, prompt.size() - at);
+        if (saving_prefix && at < prefix_mark && at + n > prefix_mark) {
+            n = prefix_mark - at; // this step ends at the system+tools prefix boundary
+        }
         if (keeping && at < mark && at + n > mark) {
             n = mark - at; // this step ends at the mark, where the state is kept
         }
@@ -529,6 +603,9 @@ bool read_prompt(const llama_tokens & prompt, size_t mark, bool turn, outcome & 
         }
         g_cached.insert(g_cached.end(), prompt.begin() + at, prompt.begin() + at + n);
         at += n;
+        if (saving_prefix && at == prefix_mark) {
+            save_prefix(llama_tokens(prompt.begin(), prompt.begin() + prefix_mark));
+        }
         if (keeping && at == mark) {
             keep_state(at, turn);
         }
@@ -540,7 +617,7 @@ bool read_prompt(const llama_tokens & prompt, size_t mark, bool turn, outcome & 
 // Reads the prompt, then writes up to max_tokens tokens. `special` says which tokens that are not text are
 // passed on as text all the same (the tags a chat template's reader looks for). on_chunk gets what was written,
 // in pieces that end on whole characters.
-outcome run(const llama_tokens & prompt, size_t mark, bool turn, common_params_sampling & sp, int max_tokens,
+outcome run(const llama_tokens & prompt, size_t mark, bool turn, size_t prefix_mark, common_params_sampling & sp, int max_tokens,
             const std::vector<std::string> & stops,
             const std::function<void(const common_chat_input & chunk)> & on_chunk) {
     outcome out;
@@ -566,7 +643,7 @@ outcome run(const llama_tokens & prompt, size_t mark, bool turn, common_params_s
             g_last.write_ms      = out.gen_ms;
         }
     } note(out);
-    if (!read_prompt(prompt, mark, turn, out)) {
+    if (!read_prompt(prompt, mark, turn, prefix_mark, out)) {
         return out;
     }
     // freed on every way out, an exception from on_chunk included
@@ -711,6 +788,40 @@ llama_tokens prompt_tokens(const common_chat_prompt & prompt) {
     return tokens;
 }
 
+// Exact token prefix before the first user message's content (BOS + system prompt + tools + user header),
+// computed via two sentinel user messages through the exact same template and tokenization path as chat().
+llama_tokens prefix_tokens(const std::string & system, const std::string & tools, bool enable_thinking) {
+    common_chat_templates_inputs a;
+    if (!system.empty()) {
+        common_chat_msg sys;
+        sys.role    = "system";
+        sys.content = system;
+        a.messages.push_back(std::move(sys));
+    }
+    common_chat_msg user;
+    user.role    = "user";
+    user.content = "A";
+    a.messages.push_back(std::move(user));
+    if (!tools.empty()) {
+        a.tools = common_chat_tools_parse_oaicompat(common_json::parse(tools));
+    }
+    a.use_jinja             = true;
+    a.add_generation_prompt = true;
+    a.enable_thinking       = enable_thinking && g_facts.thinking;
+    a.reasoning_format      = COMMON_REASONING_FORMAT_DEEPSEEK;
+
+    common_chat_templates_inputs b = a;
+    b.messages.back().content      = "Z";
+
+    const llama_tokens ta = prompt_tokens(common_chat_templates_apply(g_tmpls.get(), a).prompt);
+    const llama_tokens tb = prompt_tokens(common_chat_templates_apply(g_tmpls.get(), b).prompt);
+    size_t             n  = 0;
+    while (n < ta.size() && n < tb.size() && ta[n] == tb[n]) {
+        n++;
+    }
+    return llama_tokens(ta.begin(), ta.begin() + n);
+}
+
 void unload_locked() {
     g_tmpls.reset();
     if (g_batch != nullptr) {
@@ -738,6 +849,10 @@ void unload_locked() {
     g_cached.clear();
     g_kept.clear();
     g_kept.shrink_to_fit();
+    g_prefix.tokens.clear();
+    g_prefix.tokens.shrink_to_fit();
+    g_prefix.data.clear();
+    g_prefix.data.shrink_to_fit();
     std::lock_guard<std::mutex> lock(g_info);
     g_facts   = facts();
     g_threads = thread_facts();
@@ -984,7 +1099,7 @@ std::string generate(const std::string & prompt, float temp, float top_p, int ma
         const llama_vocab *    vocab  = llama_model_get_vocab(g_model);
         const llama_tokens     tokens = common_tokenize(vocab, prompt, /* add_special */ true, /* parse_special */ true);
         common_params_sampling sp     = sampling(temp, top_p);
-        const outcome          out    = run(tokens, 0, false, sp, max_tokens, {}, [&](const common_chat_input & chunk) {
+        const outcome          out    = run(tokens, 0, false, 0, sp, max_tokens, {}, [&](const common_chat_input & chunk) {
             if (on_token) {
                 on_token(chunk.text);
             }
@@ -1054,9 +1169,22 @@ std::string chat(const std::string & messages, const std::string & tools, bool e
         const size_t       opening = common_tokenize(vocab, session.generation_prompt(), false, true).size();
         const size_t       mark    = opening < prompt.size() ? prompt.size() - opening : 0;
 
+        // If no RAM prefix checkpoint matches this prompt yet (e.g., first message arrived before warm() ran
+        // or tools/instructions changed), snapshot at the exact system+tools prefix boundary during prefill.
+        size_t prefix_mark = 0;
+        const bool have_prefix = !g_prefix.data.empty() && g_prefix.tokens.size() < prompt.size() &&
+                                 std::equal(g_prefix.tokens.begin(), g_prefix.tokens.end(), prompt.begin());
+        if (!have_prefix && !inputs.messages.empty()) {
+            const std::string  sys  = inputs.messages.front().role == "system" ? inputs.messages.front().content : "";
+            const llama_tokens pref = prefix_tokens(sys, tools, enable_thinking);
+            if (!pref.empty() && pref.size() < prompt.size() && std::equal(pref.begin(), pref.end(), prompt.begin())) {
+                prefix_mark = pref.size();
+            }
+        }
+
         common_chat_input last; // the final piece is given to finish(), which reads the output as a whole
         bool              have_last = false;
-        const outcome     out = run(prompt, mark, turn, sp, max_tokens, session.additional_stops(),
+        const outcome     out = run(prompt, mark, turn, prefix_mark, sp, max_tokens, session.additional_stops(),
                                     [&](const common_chat_input & chunk) {
                                         if (have_last) {
                                             feed(last);
@@ -1113,6 +1241,120 @@ std::string apply_template(const std::string & messages, const std::string & too
     } catch (const std::exception & e) {
         return failed(e.what());
     }
+}
+
+std::string warm(const std::string & system, const std::string & tools, bool enable_thinking) {
+    std::unique_lock<std::mutex> lock(g_run, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        common_json j = common_json::object();
+        j["ok"]       = false;
+        j["busy"]     = true;
+        return j.dump_safe();
+    }
+    if (g_ctx == nullptr || !g_tmpls) {
+        return failed("No model is loaded.");
+    }
+    g_warm_at.store(g_warm_seq.load());
+    warm_guard warming;
+    if (warm_aborted()) {
+        common_json j = common_json::object();
+        j["ok"]        = false;
+        j["cancelled"] = true;
+        return j.dump_safe();
+    }
+    try {
+        const auto         started = std::chrono::steady_clock::now();
+        const llama_tokens prefix  = prefix_tokens(system, tools, enable_thinking);
+        const int          n_ctx   = (int) llama_n_ctx(g_ctx);
+        if (prefix.empty()) {
+            common_json j    = common_json::object();
+            j["ok"]          = true;
+            j["tokens"]      = 0;
+            j["cached"]      = 0;
+            j["saved"]       = false;
+            j["state_bytes"] = 0;
+            j["ms"]          = ms_since(started);
+            return j.dump_safe();
+        }
+        if ((int) prefix.size() + CTX_HEADROOM >= n_ctx) {
+            common_json j = common_json::object();
+            j["ok"]       = false;
+            j["too_long"] = true;
+            return j.dump_safe();
+        }
+        if (g_prefix.tokens == prefix && !g_prefix.data.empty()) {
+            common_json j    = common_json::object();
+            j["ok"]          = true;
+            j["tokens"]      = (int) prefix.size();
+            j["cached"]      = (int) prefix.size();
+            j["saved"]       = true;
+            j["state_bytes"] = (int64_t) g_prefix.data.size();
+            j["ms"]          = ms_since(started);
+            return j.dump_safe();
+        }
+
+        size_t keep = 0;
+        while (keep < g_cached.size() && keep < prefix.size() && g_cached[keep] == prefix[keep]) {
+            keep++;
+        }
+        while (!g_kept.empty() && g_kept.back().at > keep) {
+            g_kept.pop_back();
+        }
+        if (keep < g_cached.size()) {
+            if (keep > 0 && g_partial && llama_memory_seq_rm(llama_get_memory(g_ctx), 0, (llama_pos) keep, -1)) {
+                // kept
+            } else {
+                keep = g_partial ? 0 : back_to_kept(keep);
+                if (keep == 0) {
+                    forget_context();
+                }
+            }
+        }
+        g_cached.resize(keep);
+
+        const size_t step = std::max<size_t>(1, std::min<size_t>(llama_n_batch(g_ctx), WARM_BATCH));
+        for (size_t at = keep; at < prefix.size();) {
+            if (warm_aborted()) {
+                common_json j  = common_json::object();
+                j["ok"]        = false;
+                j["cancelled"] = true;
+                return j.dump_safe();
+            }
+            const size_t  n   = std::min(step, prefix.size() - at);
+            const int32_t ret = read_tokens(prefix.data() + at, (int32_t) n, (llama_pos) at, false);
+            if (ret != 0) {
+                after_failed_step(ret);
+                common_json j  = common_json::object();
+                j["ok"]        = false;
+                j["cancelled"] = warm_aborted();
+                return j.dump_safe();
+            }
+            g_cached.insert(g_cached.end(), prefix.begin() + at, prefix.begin() + at + n);
+            at += n;
+        }
+        if (warm_aborted()) {
+            common_json j  = common_json::object();
+            j["ok"]        = false;
+            j["cancelled"] = true;
+            return j.dump_safe();
+        }
+        const bool saved = save_prefix(prefix);
+        common_json j    = common_json::object();
+        j["ok"]          = true;
+        j["tokens"]      = (int) prefix.size();
+        j["cached"]      = (int) keep;
+        j["saved"]       = saved;
+        j["state_bytes"] = saved ? (int64_t) g_prefix.data.size() : (int64_t) 0;
+        j["ms"]          = ms_since(started);
+        return j.dump_safe();
+    } catch (const std::exception & e) {
+        forget_context();
+        return failed(e.what());
+    }
+}
+
+void cancel_warm() {
+    g_warm_seq.fetch_add(1);
 }
 
 void cancel() {

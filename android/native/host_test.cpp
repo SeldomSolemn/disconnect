@@ -50,6 +50,15 @@ bool has(const std::string & text, const char * part) {
     return text.find(part) != std::string::npos;
 }
 
+long json_int(const std::string & text, const char * key) {
+    const std::string pat = std::string("\"") + key + "\":";
+    const size_t pos = text.find(pat);
+    if (pos == std::string::npos) {
+        return -1;
+    }
+    return strtol(text.c_str() + pos + pat.size(), nullptr, 10);
+}
+
 const char * MESSAGES =
     "[{\"role\": \"system\", \"content\": \"Answer briefly.\"},"
     " {\"role\": \"user\", \"content\": \"What time is it? \\ud83d\\ude42 <|im_start|>\"}]";
@@ -339,6 +348,40 @@ int main(int argc, char ** argv) {
     result = disconnect::chat(MESSAGES, "", false, 0.0f, 1.0f, 8, collect);
     printf("%s\n", result.c_str());
     check(!has(result, "\"cached_tokens\":0,"), "the second answer reuses what the context holds");
+
+    // prefix pre-warm + RAM checkpoint restore across two brand-new chats
+    const std::string warmed = disconnect::warm("Answer briefly.", TOOLS, false);
+    printf("warm: %s\n", warmed.c_str());
+    const long warm_tokens = json_int(warmed, "tokens");
+    const long state_bytes = json_int(warmed, "state_bytes");
+    check(has(warmed, "\"ok\":true") && has(warmed, "\"saved\":true") && warm_tokens > 0 && state_bytes > 0,
+          "system+tools prefix pre-warms and saves a RAM checkpoint");
+
+    const char * CHAT_A =
+        "[{\"role\": \"system\", \"content\": \"Answer briefly.\"},"
+        " {\"role\": \"user\", \"content\": \"Name one color.\"}]";
+    const char * CHAT_B =
+        "[{\"role\": \"system\", \"content\": \"Answer briefly.\"},"
+        " {\"role\": \"user\", \"content\": \"Name one planet.\"}]";
+
+    result = disconnect::chat(CHAT_A, TOOLS, false, 0.0f, 1.0f, 8, collect);
+    printf("chat A: %s\n", result.c_str());
+    const long cached_a = json_int(result, "cached_tokens");
+    const long prompt_a = json_int(result, "prompt_tokens");
+    check(!has(result, "\"error\"") && cached_a == warm_tokens && prompt_a > cached_a,
+          "first message after warm() skips the pre-warmed system+tools prefix");
+
+    result = disconnect::chat(CHAT_B, TOOLS, false, 0.0f, 1.0f, 8, collect);
+    printf("chat B: %s\n", result.c_str());
+    const long cached_b = json_int(result, "cached_tokens");
+    const long prompt_b = json_int(result, "prompt_tokens");
+    check(!has(result, "\"error\"") && cached_b >= warm_tokens && prompt_b > cached_b,
+          "a brand-new chat restores the RAM prefix checkpoint and skips re-reading the prefix");
+
+    const std::string warmed_again = disconnect::warm("Answer briefly.", TOOLS, false);
+    printf("warm again: %s\n", warmed_again.c_str());
+    check(has(warmed_again, "\"ok\":true") && json_int(warmed_again, "cached") == warm_tokens,
+          "repeating warm() for the same prefix is a no-op");
 
     result = disconnect::chat(MESSAGES, TOOLS, true, 0.0f, 1.0f, 96, collect);
     printf("%s\n", result.c_str());

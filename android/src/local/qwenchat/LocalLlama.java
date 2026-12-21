@@ -116,6 +116,17 @@ final class LocalLlama {
         return json(nativeTemplate(bytes(messages), bytes(tools), thinking));
     }
 
+    /** Pre-warms the system + tools prefix and snapshots sequence 0 in RAM so new chats skip re-reading it. */
+    static JSONObject warm(String system, String tools, boolean thinking) {
+        if (!usable) return Api.json("ok", false);
+        return json(nativeWarm(bytes(system), bytes(tools), thinking));
+    }
+
+    /** Stops an in-flight warm() without affecting normal cancel()/resume() state. */
+    static void cancelWarm() {
+        if (usable) nativeCancelWarm();
+    }
+
     /**
      * Ends the load or generation in progress as soon as it can stop, and holds: a load(), generate() or chat()
      * called afterwards gives up at once, until {@link #resume()}. A stop that arrives just before the call it was
@@ -154,6 +165,8 @@ final class LocalLlama {
     private static native byte[] nativeGenerate(byte[] prompt, float temp, float topP, int maxTokens, Sink sink);
     private static native byte[] nativeChat(byte[] messages, byte[] tools, boolean thinking, float temp, float topP, int maxTokens, Sink sink);
     private static native byte[] nativeTemplate(byte[] messages, byte[] tools, boolean thinking);
+    private static native byte[] nativeWarm(byte[] system, byte[] tools, boolean thinking);
+    private static native void nativeCancelWarm();
     private static native void nativeCancel();
     private static native void nativeResume();
 }

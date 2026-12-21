@@ -152,8 +152,9 @@ final class PhoneActions {
                         "query", string("Search words"));
             case "desktop":
                 // when to call it is said in things a small model can tell: the kind of task, not how able it is itself
-                return function("ask_desktop", "Ask the desktop's larger model: always use it for code, research, multi-step analysis, "
-                                + "hard math or facts you aren't sure of; it sees only your prompt.",
+                return function("ask_desktop", "Hand off to the much smarter desktop model. Always call this instead of answering yourself "
+                                + "whenever the user asks for code or scripts, technical comparisons, system design, math proofs, "
+                                + "research, or detailed multi-step explanations. Do not use for quick chat or phone tools. It sees only your prompt.",
                         new String[]{"prompt"},
                         "prompt", string("Full question with context"));
             case "timer":
