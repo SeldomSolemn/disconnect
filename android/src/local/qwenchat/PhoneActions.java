@@ -191,9 +191,10 @@ final class PhoneActions {
                         "message", string("Message text"),
                         "name", string("Optional contact name"));
             case "weather":
-                return function("get_weather", "Get current weather and forecast; use this instead of web_search for weather.",
+                return function("get_weather", "Get current weather and forecast; use this instead of web_search for weather. "
+                                + "For local weather with no city named, omit the location or call get_location first: the time zone is not a city.",
                         new String[0],
-                        "location", string("City; omit for here"));
+                        "location", string("City, or coordinates like 30.43, -87.22; omit for here"));
             case "calendar":
                 return function("read_calendar", "List upcoming calendar events.",
                         new String[0],
@@ -330,13 +331,19 @@ final class PhoneActions {
                 case "weather": {
                     String place = words(args, "location", 80);
                     if (place.isEmpty()) place = words(args, "city", 80);
-                    String lower = place.toLowerCase(Locale.ROOT);
-                    if (lower.equals("here") || lower.equals("current location") || lower.equals("current") || lower.equals("my location")) place = "";
+                    if (place.isEmpty()) place = words(args, "place", 80);
+                    double[] given = latLon(args);
+                    if (place.isEmpty() && given != null) place = coordinatesText(given);
+                    if (WeatherPlace.here(place)) place = "";
+                    double[] coordinates = WeatherPlace.coordinates(place);
+                    if (coordinates != null) place = coordinatesText(coordinates); // written one way, so that it is shown and sent as it was read
                     p.args.put("location", place);
                     p.screen = place.isEmpty(); // the phone's own position: Android may have to be asked
                     p.title = place.isEmpty() ? "Check weather (current location)" : "Check weather: " + place;
                     p.note = place.isEmpty()
                             ? "If you allow it, this phone's approximate position, rounded to about a kilometre, goes to open-meteo.com, a free weather service. Nothing else is sent."
+                            : coordinates != null
+                            ? "If you allow it, these coordinates go to open-meteo.com, a free weather service. Nothing else is sent."
                             : "If you allow it, this place name goes to open-meteo.com, a free weather service. Nothing else is sent.";
                     break;
                 }
@@ -877,11 +884,17 @@ final class PhoneActions {
         try {
             String name = "Current location";
             double lat, lon;
+            double[] coordinates;
             if (place.isEmpty()) {
                 String[] parts = position == null ? new String[0] : position.split(",");
-                if (parts.length != 2) throw new NoWeather("the phone's position is not known. Ask the user for a city name");
+                if (parts.length != 2) throw new NoWeather("the phone's position is not known. Call get_location, or ask the user for a city name");
                 lat = Double.parseDouble(parts[0]);
                 lon = Double.parseDouble(parts[1]);
+            } else if ((coordinates = WeatherPlace.coordinates(place)) != null) {
+                // coordinates, as get_location gives them: used as they are, not looked up as the name of a town
+                lat = coordinates[0];
+                lon = coordinates[1];
+                name = coordinatesText(coordinates);
             } else {
                 JSONObject found = geocode(place, holder);
                 if (found == null) throw new NoWeather("no place named \"" + place + "\" was found. Ask the user for the city's name");
@@ -904,6 +917,24 @@ final class PhoneActions {
         } catch (IOException | JSONException e) {
             throw new NoWeather("the weather service could not be reached");
         }
+    }
+
+    /** "30.4300" as "30.43", "30.0000" as "30". */
+    private static String trim(String number) {
+        return number.indexOf('.') < 0 ? number : number.replaceAll("0+$", "").replaceAll("[.]$", "");
+    }
+
+    /** "30.43, -87.22" */
+    private static String coordinatesText(double[] coordinates) {
+        return trim(String.format(Locale.US, "%.4f", coordinates[0])) + ", " + trim(String.format(Locale.US, "%.4f", coordinates[1]));
+    }
+
+    /** Separate "lat" and "lon" (or "latitude" and "longitude") arguments as coordinates, or null. */
+    private static double[] latLon(JSONObject args) {
+        String lat = "", lon = "";
+        for (String key : new String[]{"lat", "latitude"}) if (lat.isEmpty()) lat = words(args, key, 20);
+        for (String key : new String[]{"lon", "lng", "longitude"}) if (lon.isEmpty()) lon = words(args, key, 20);
+        return lat.isEmpty() || lon.isEmpty() ? null : WeatherPlace.coordinates(lat + ", " + lon);
     }
 
     /**

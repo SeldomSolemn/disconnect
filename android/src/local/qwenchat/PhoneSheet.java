@@ -250,16 +250,22 @@ final class PhoneSheet {
             TextView use = small(a, "Use", Ui.PLAIN);
             use.setContentDescription("Use " + e.name);
             enable(use, !phone.busy());
-            use.setOnClickListener(v -> {
+            // the whole row does what Use does, so that the small button need not be hit; Delete stays its own button,
+            // and a button that is tapped takes the tap itself
+            View.OnClickListener select = v -> {
                 models.setActive(e.id);
                 if (phone.loaded()) phone.unload(); // the other one is loaded by the next message
                 a.phoneChanged();
-            });
+            };
+            use.setOnClickListener(select);
+            row.setOnClickListener(select);
+            row.setClickable(!phone.busy());
+            row.setContentDescription("Use " + e.name);
+            row.setBackground(Ui.ripple(a, null, 10));
+            row.setPadding(Ui.dp(a, 13), Ui.dp(a, 6), Ui.dp(a, 13), Ui.dp(a, 6));
             row.addView(use, after(a));
             row.addView(delete(a, e), after(a));
-            LinearLayout.LayoutParams lp = gap(a, 12);
-            lp.leftMargin = Ui.dp(a, 13); // in line with the words and buttons in the card above
-            lp.rightMargin = Ui.dp(a, 13);
+            LinearLayout.LayoutParams lp = gap(a, 6);
             box.addView(row, lp);
         }
 

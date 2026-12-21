@@ -1161,10 +1161,14 @@ final class Phone {
                     } else {
                         // without exact coordinates: rounded to about a kilometre, which is what Android's approximate position is good for
                         String digits = locationExact ? "%.5f" : "%.2f";
-                        text = "The phone is at latitude " + String.format(Locale.US, digits, where.optDouble("lat")) + ", longitude "
+                        // the nearest town, named on the phone from a list that comes with the app, so that a small model
+                        // does not take the time zone for the city
+                        String named = Places.describe(app, where.optDouble("lat"), where.optDouble("lon"));
+                        text = (named != null ? "The phone is " + named + ", at latitude " : "The phone is at latitude ") + String.format(Locale.US, digits, where.optDouble("lat")) + ", longitude "
                                 + String.format(Locale.US, digits, where.optDouble("lon"))
                                 + (locationExact && where.has("accuracy") ? " (within about " + Math.round(where.optDouble("accuracy")) + " m)" : locationExact ? "" : " (rounded to about a kilometre)")
-                                + ". Time zone: " + where.optString("zone", TimeZone.getDefault().getID()) + ".";
+                                + ". Time zone: " + where.optString("zone", TimeZone.getDefault().getID())
+                                + " (a time zone, which can span many cities; not the name of where the phone is).";
                         out = text;
                     }
                     break;
@@ -1187,7 +1191,7 @@ final class Phone {
                     String place = plan.args.optString("location"), position = supplied == null ? null : Api.str(supplied, "result");
                     if (place.isEmpty() && position == null) {
                         error = supplied == null ? "the phone has no recent position" : supplied.optString("problem", "the phone has no recent position");
-                        text = "The weather was not looked up: " + error + ". Ask the user for a city name.";
+                        text = "The weather was not looked up: " + error + ". Call get_location, or ask the user for a city name.";
                         break;
                     }
                     try {
