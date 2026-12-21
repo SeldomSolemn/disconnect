@@ -83,6 +83,7 @@ std::vector<kept_state> g_kept; // in the order of `at`
 struct facts {
     bool        loaded = false, has_template = false, thinking = false;
     std::string name, path, system, kv;
+    bool        extra_bufts = true; // whether the weights were repacked for the processor
     int         n_ctx = 0, n_ctx_train = 0;
     uint64_t    size = 0, n_params = 0;
 };
@@ -879,6 +880,7 @@ std::string load(const std::string & path, int n_ctx, int n_threads) {
     now.n_ctx       = (int) llama_n_ctx(g_ctx);
     now.n_ctx_train = trained;
     now.kv          = kv;
+    now.extra_bufts = mp.use_extra_bufts;
     now.size        = llama_model_size(g_model);
     now.n_params    = llama_model_n_params(g_model);
     now.system      = llama_print_system_info(); // taken here, under the lock: it writes into one shared buffer
@@ -946,6 +948,7 @@ std::string stats() {
     j["cores"]           = threads.cores_decode;
     j["cores_batch"]     = threads.cores_batch;
     j["kv_type"]         = now.kv;
+    j["extra_bufts"]     = now.extra_bufts;
     common_json clusters = common_json::array(); // the cores by their top speed: [{"cores": "0-3", "speed": 1950000}]
     for (size_t i = 0; i < g_plan.order.size();) {
         std::vector<int> group;

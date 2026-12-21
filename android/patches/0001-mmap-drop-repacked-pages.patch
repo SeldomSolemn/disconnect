@@ -1,0 +1,74 @@
+From: SeldomSolemn <326306651+SeldomSolemn@users.noreply.github.com>
+Subject: [PATCH] mmap: drop the mapped pages of weights that were copied or repacked
+
+Against llama.cpp 6a72ead81. The model file is no longer read in up front
+(no MAP_POPULATE, no prefetch), and once a tensor has been copied or repacked
+from the mapping into a buffer of its own, the mapping pages that hold it are
+dropped, so the weights are not held twice.
+
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2049,7 +2049,11 @@
+     // simple heuristic to disable prefetch when it is (probably) not helpful
+     // if the model (without the lazy tensors, which are never prefetched) is larger than host RAM, then the first shards may be evicted before they are uploaded,
+     // defeating the purpose of prefetching in the first place
+-    bool prefetch = true;
++    // Disconnect: do not read the whole file in up front. Weights that stay in the mapping are read when
++    // they are used, and weights that are copied or repacked into a buffer of their own are dropped from
++    // the mapping right after (llama_model_loader::load_all_data), so reading them in before would only
++    // raise the memory used while loading.
++    bool prefetch = false;
+     if (ml.use_mmap && !use_mlock && act_gpu_layers > 0) {
+         size_t free, total;
+         ggml_backend_dev_memory(cpu_dev, &free, &total);
+--- a/src/llama-mmap.cpp
++++ b/src/llama-mmap.cpp
+@@ -718,7 +718,9 @@
+                     strerror(errno));
+         }
+         // MAP_POPULATE would fault in the lazy ranges too
+-        if (prefetch && lazy_ranges.empty()) { flags |= MAP_POPULATE; }
++        // Disconnect: never populate the mapping up front (see llama_model_base::load_tensors)
++        (void) prefetch;
++        (void) lazy_ranges;
+ #endif
+         addr = mmap(NULL, file->size(), PROT_READ, flags, fd, 0);
+         if (addr == MAP_FAILED) {
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -15,6 +15,12 @@
+ #include <regex>
+ #include <unordered_set>
+ 
++#if defined(__linux__) || defined(__ANDROID__)
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#endif
++
+ static const size_t kiB = 1024;
+ static const size_t MiB = 1024*kiB;
+ static const size_t GiB = 1024*MiB;
+@@ -1923,6 +1929,22 @@
+                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
+             } else {
+                 ggml_backend_tensor_set(cur, data, 0, n_size);
++#if defined(__linux__) || defined(__ANDROID__)
++                // Disconnect: this tensor was copied, or repacked, from the mapping into a buffer of its
++                // own, so the mapping's pages of it are not read again. Drop them, page-aligned inwards so
++                // that a page shared with a neighbouring tensor that stays in the mapping is kept.
++                if (use_mmap && !check_tensors && !lazy.has(cur) && validation_result.empty()) {
++                    const size_t page  = (size_t) sysconf(_SC_PAGESIZE);
++                    const size_t begin = weight->offs;
++                    const size_t end   = weight->offs + n_size;
++                    const size_t ab    = (begin + page - 1) & ~(page - 1);
++                    const size_t ae    = end & ~(page - 1);
++                    if (ae > ab) {
++                        madvise((uint8_t *) mapping->addr() + ab, ae - ab, MADV_DONTNEED);
++                        posix_fadvise(files.at(weight->idx)->file_id(), (off_t) ab, (off_t) (ae - ab), POSIX_FADV_DONTNEED);
++                    }
++                }
++#endif
+             }
+         } else {
+             const auto & file = files.at(weight->idx);
