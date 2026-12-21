@@ -453,6 +453,9 @@ final class MessageView extends LinearLayout {
         if ("phone".equals(msg.stats.optString("by"))) { // written by the model on the phone, not by the server's
             String model = msg.stats.optString("model");
             bits.append(model.isEmpty() ? "On this phone" : model + " on this phone");
+        } else if ("desktop".equals(msg.stats.optString("by"))) { // the desktop model, asked by the model on the phone
+            String model = msg.stats.optString("model");
+            bits.append(model.isEmpty() || "The desktop model".equals(model) ? "On the desktop" : model + " on the desktop");
         }
         double speed = msg.stats.optDouble("tok_s", 0);
         long tokens = msg.stats.optLong("completion_tokens", 0);

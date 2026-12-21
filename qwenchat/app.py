@@ -926,7 +926,8 @@ class Handler(BaseHTTPRequestHandler):
         for key in ("finish", "model"):
             if isinstance(given.get(key), str):
                 stats[key] = given[key][:80]
-        stats["by"] = "phone"  # the clients say so under the reply
+        # the clients say so under the reply; "desktop" when the phone's model handed the question to the model here
+        stats["by"] = "desktop" if given.get("by") == "desktop" else "phone"
         calls = []
         for call in (row.get("calls") if isinstance(row.get("calls"), list) else [])[:MAX_CALLS]:
             if not isinstance(call, dict):

@@ -932,19 +932,79 @@ public final class MainActivity extends Activity implements MessageView.Host {
             none.setPadding(dp(10), dp(12), dp(10), dp(12));
             chatRows.addView(none);
         }
-        boolean anyPinned = chats.length() > 0 && chats.optJSONObject(0) != null && chats.optJSONObject(0).optBoolean("pinned");
-        boolean inPinned = false;
+        // pinned chats first, as they were; the others in groups by the day they were last changed, each group
+        // under a header that opens and closes it
+        java.util.List<JSONObject> pinnedRows = new ArrayList<>();
+        java.util.LinkedHashMap<String, java.util.List<JSONObject>> groups = new java.util.LinkedHashMap<>();
+        java.util.Map<String, String> labels = new java.util.HashMap<>();
+        long now = System.currentTimeMillis();
+        java.util.TimeZone zone = java.util.TimeZone.getDefault();
+        String activeGroup = null;
         for (int i = 0; i < chats.length(); i++) {
             JSONObject row = chats.optJSONObject(i);
             if (row == null) continue;
+            if (row.optBoolean("pinned")) {
+                pinnedRows.add(row);
+                continue;
+            }
+            double updated = row.optDouble("updated", 0);
+            String key = ChatDates.key(updated, now, zone);
+            if (!groups.containsKey(key)) {
+                groups.put(key, new ArrayList<>());
+                labels.put(key, ChatDates.label(key, updated, now, zone));
+            }
+            groups.get(key).add(row);
+            if (row.optString("id").equals(chatId)) activeGroup = key;
+        }
+        if (!pinnedRows.isEmpty()) {
+            chatRows.addView(sectionHead("Pinned", true));
+            for (JSONObject row : pinnedRows) chatRows.addView(chatLine(row), Ui.lp(Ui.MATCH, Ui.WRAP));
+        }
+        android.content.SharedPreferences folds = getSharedPreferences("app", MODE_PRIVATE);
+        for (java.util.Map.Entry<String, java.util.List<JSONObject>> group : groups.entrySet()) {
+            String key = group.getKey();
+            java.util.List<JSONObject> rows = group.getValue();
+            // Today and Yesterday are open, and so is the group of the chat that is open; a choice of the user's stays
+            boolean fallback = ChatDates.openByDefault(key) || key.equals(activeGroup);
+            boolean open = folds.getBoolean("chatgroup." + key, fallback);
+            chatRows.addView(groupHead(key, labels.get(key), rows.size(), open));
+            if (open) for (JSONObject row : rows) chatRows.addView(chatLine(row), Ui.lp(Ui.MATCH, Ui.WRAP));
+        }
+    }
+
+    private TextView sectionHead(String text, boolean first) {
+        TextView head = Ui.text(this, text, 12.5f, R.color.muted);
+        head.setPadding(dp(12), dp(first ? 2 : 12), dp(12), dp(4));
+        return head;
+    }
+
+    /** The header of a group of chats by date: its name, how many chats, and whether it is open. A tap turns it. */
+    private View groupHead(String key, String label, int count, boolean open) {
+        LinearLayout head = Ui.row(this);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.setBackground(Ui.ripple(this, null, 10));
+        head.setClickable(true);
+        head.setMinimumHeight(dp(44));
+        TextView name = Ui.text(this, label, 12.5f, R.color.muted);
+        name.setTypeface(Typeface.DEFAULT_BOLD);
+        head.addView(name, Ui.lp(0, Ui.WRAP, 1));
+        TextView number = Ui.text(this, String.valueOf(count), 12.5f, R.color.muted);
+        head.addView(number, Ui.margins(Ui.lp(Ui.WRAP, Ui.WRAP), 0, 0, dp(8), 0));
+        TextView chevron = Ui.text(this, open ? "▾" : "▸", 14, R.color.muted);
+        head.addView(chevron);
+        head.setPadding(dp(12), dp(8), dp(14), dp(8));
+        head.setContentDescription(label + ", " + count + (count == 1 ? " chat, " : " chats, ") + (open ? "open" : "closed"));
+        head.setOnClickListener(v -> {
+            getSharedPreferences("app", MODE_PRIVATE).edit().putBoolean("chatgroup." + key, !open).apply();
+            renderChatRows();
+        });
+        return head;
+    }
+
+    /** One chat in the list: its name, and a button to delete it. */
+    private View chatLine(JSONObject row) {
             String id = row.optString("id");
             boolean pinned = row.optBoolean("pinned");
-            if (anyPinned && (i == 0 || inPinned && !pinned)) {
-                TextView head = Ui.text(this, pinned ? "Pinned" : "Others", 12.5f, R.color.muted);
-                head.setPadding(dp(12), dp(i == 0 ? 2 : 12), dp(12), dp(4));
-                chatRows.addView(head);
-            }
-            inPinned = pinned;
             String name = row.optString("title").isEmpty() ? "New chat" : row.optString("title");
             CharSequence label = name;
             if (row.optBoolean("live")) {
@@ -987,8 +1047,7 @@ public final class MainActivity extends Activity implements MessageView.Host {
             delete.setPadding(dp(11), dp(11), dp(11), dp(11));
             delete.setOnClickListener(v -> deleteChat(id, name));
             line.addView(delete, Ui.lp(dp(40), dp(40)));
-            chatRows.addView(line, Ui.lp(Ui.MATCH, Ui.WRAP));
-        }
+            return line;
     }
 
     /** Pinned chats stay at the top of the list, in the order they were pinned. */

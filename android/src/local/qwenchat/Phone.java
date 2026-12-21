@@ -670,6 +670,10 @@ final class Phone {
         boolean finished;
         volatile boolean discarded; // its chat was deleted: nothing of it is saved or sent
         volatile JSONObject asking;
+        /** Set when the desktop model answered a question of the phone's model and its answer is this reply. */
+        String desktopAnswered;
+        JSONObject desktopStats;
+        int contentBeforeDesktop;
         Boolean answer;
         JSONObject given;
         long thinkStart, thinkEnd, waited;
@@ -865,6 +869,10 @@ final class Phone {
             long first = start == null ? chat().optLong("phone_from", 0) : start;
             JSONArray history = history(first);
             if (history.length() == 0) throw new Failed("There is nothing to answer.");
+            // A reply of the desktop model can be far longer than the phone's context. An earlier message that is
+            // longer than the room is shortened for the model (its beginning and its end stay), so that the newest
+            // messages are not pushed out by it and the phone's model never has to read more than fits.
+            shortenLong(history, Math.max(1200, room * 3 / 2));
             JSONArray steps = new JSONArray(); // this reply's own turns with tool calls, and what the calls returned
             int size = size(joined(system, history, steps), toolsJson, think);
             if (size > room) {
@@ -945,6 +953,7 @@ final class Phone {
                 }
                 JSONArray made = new JSONArray();
                 List<JSONObject> results = new ArrayList<>();
+                boolean handedOver = false;
                 // how long a result may be, in characters: a share of the tokens that are still free, at about
                 // three characters to a token. When little is free, older messages make way before the next round.
                 int spare = room - (int) (out.optLong("prompt_tokens") + out.optLong("completion_tokens"));
@@ -961,9 +970,15 @@ final class Phone {
                     made.put(Api.json("id", id, "type", "function", "function", Api.json("name", name, "arguments", arguments)));
                     results.add(Api.json("role", "tool", "tool_call_id", id, "content", use(name, arguments, limit)));
                     if (cancel.get()) throw new Stopped();
+                    if (desktopAnswered != null) {
+                        // the desktop model answered in the chat itself: the phone's model does not read or rewrite it
+                        handedOver = true;
+                        break;
+                    }
                 }
                 JSONObject turn = Api.json("role", "assistant", "content", said, "tool_calls", made);
                 if (!out.optString("reasoning").isEmpty()) put(turn, "reasoning_content", out.optString("reasoning"));
+                if (handedOver) break;
                 steps.put(turn);
                 for (JSONObject result : results) steps.put(result);
                 synchronized (this) {
@@ -978,6 +993,20 @@ final class Phone {
             if (seconds > 0 && written > 0) put(stats, "tok_s", Math.round(10.0 * written / seconds) / 10.0);
             if (calls.length() > 0) put(stats, "tools", calls.length());
             return stats;
+        }
+
+        /**
+         * Shortens every message but the newest that is longer than {@code chars} characters, for the model only:
+         * the chat itself keeps the whole text. The newest message is the one being answered and is left as it is.
+         */
+        private void shortenLong(JSONArray history, int chars) {
+            for (int i = 0; i < history.length() - 1; i++) {
+                JSONObject m = history.optJSONObject(i);
+                String text = m == null ? "" : m.optString("content");
+                if (text.length() <= chars) continue;
+                int head = chars * 2 / 3, tail = chars - head;
+                put(m, "content", text.substring(0, head).trim() + "\n[… part of this message is left out here …]\n" + text.substring(text.length() - tail).trim());
+            }
         }
 
         /**
@@ -1222,18 +1251,59 @@ final class Phone {
                     break;
                 }
                 default: // the desktop model
+                    // Like a group chat: the desktop model answers in the chat itself. Its answer is written into the
+                    // reply as it comes, whole, and is shown as written by the desktop model; the phone's model does not
+                    // get it back. Only when the desktop model fails does the phone's model get a short note and answer.
+                    contentBeforeDesktop = content.length();
                     try {
-                        JSONObject end = app.api.ask(detail, event -> false, asked, cancel);
+                        JSONObject end = app.api.ask(detail, event -> {
+                            String t = event.optString("t");
+                            if ("c".equals(t)) {
+                                String piece = event.optString("d");
+                                if (!piece.isEmpty()) {
+                                    phase("answering");
+                                    synchronized (Reply.this) {
+                                        content.append(piece);
+                                        events.add(Api.json("t", "c", "d", piece));
+                                        Reply.this.notifyAll();
+                                    }
+                                }
+                            } else if ("phase".equals(t)) {
+                                phase(event.optString("v", "running"));
+                            }
+                            return false;
+                        }, asked, cancel);
                         String answered = end.optString("content").trim();
-                        if (!"done".equals(end.optString("status")) || answered.isEmpty()) {
+                        String state = end.optString("status");
+                        if ("done".equals(state) && !answered.isEmpty()) {
+                            synchronized (this) {
+                                // the answer as a whole, as the server read it (thinking tags taken out)
+                                if (!content.substring(contentBeforeDesktop).equals(answered)) {
+                                    content.setLength(contentBeforeDesktop);
+                                    content.append(answered);
+                                    events.add(Api.json("t", "answer", "d", content.toString()));
+                                    notifyAll();
+                                }
+                            }
+                            String who = Api.str(end, "model");
+                            if (who == null || who.trim().isEmpty()) who = desktopName;
+                            desktopAnswered = who == null || who.trim().isEmpty() ? "The desktop model" : who.trim();
+                            desktopStats = end.optJSONObject("stats");
+                            text = "";
+                        } else if (cancel.get() || "stopped".equals(state)) {
+                            if (content.length() > contentBeforeDesktop) desktopAnswered = desktopName.isEmpty() ? "The desktop model" : desktopName;
+                            throw new Stopped();
+                        } else {
+                            dropDesktopText();
                             error = Api.str(end, "error") != null ? lower(end.optString("error")) : "it gave no answer";
                             text = "The desktop model did not answer: " + error + "." + (answered.isEmpty() ? "" : "\nWhat it had written:\n" + cut(answered, limit));
-                        } else {
-                            text = cut(answered, limit);
-                            out = answered.length() > 4000 ? answered.substring(0, 4000) + "\n[cut here]" : answered;
                         }
                     } catch (Api.Failure failure) {
-                        if (cancel.get()) throw new Stopped();
+                        if (cancel.get()) {
+                            if (content.length() > contentBeforeDesktop) desktopAnswered = desktopName.isEmpty() ? "The desktop model" : desktopName;
+                            throw new Stopped();
+                        }
+                        dropDesktopText();
                         error = lower(failure.getMessage());
                         text = "The desktop model could not be asked: " + error + ".";
                     }
@@ -1244,6 +1314,17 @@ final class Phone {
             if (out != null) put(entry, "out", out);
             if (results != null) put(entry, "results", results);
             return listed(index, entry, error, text);
+        }
+
+        /** The desktop model failed part-way: what it had written goes, and the phone's model answers instead. */
+        private void dropDesktopText() {
+            synchronized (this) {
+                if (content.length() > contentBeforeDesktop) {
+                    content.setLength(contentBeforeDesktop);
+                    events.add(Api.json("t", "answer", "d", content.toString()));
+                    notifyAll();
+                }
+            }
         }
 
         private String toolName(String key) {
@@ -1288,10 +1369,23 @@ final class Phone {
         private void finish(String status, String error, JSONObject stats) {
             long now = System.currentTimeMillis();
             put(stats, "total_s", Math.round((now - started) / 100.0) / 10.0);
+            double wholeTurn = Math.round((now - started) / 100.0) / 10.0;
             if (thinkStart > 0) put(stats, "think_s", Math.round(Math.max(0, (thinkEnd > 0 ? thinkEnd : now) - thinkStart - waited) / 100.0) / 10.0);
-            put(stats, "by", "phone");
-            PhoneModels.Entry model = models.active();
-            if (model != null) put(stats, "model", model.name);
+            if (desktopAnswered != null && content.length() > contentBeforeDesktop) {
+                // written by the desktop model, which the phone's model asked: the stats are the desktop's
+                stats = Api.json("by", "desktop", "model", desktopAnswered);
+                if (desktopStats != null) {
+                    for (String key : new String[]{"tok_s", "prompt_tokens", "completion_tokens", "total_s", "finish"}) {
+                        if (desktopStats.has(key) && !desktopStats.isNull(key)) put(stats, key, desktopStats.opt(key));
+                    }
+                }
+                if (calls.length() > 0) put(stats, "tools", calls.length());
+                if (!stats.has("total_s")) put(stats, "total_s", wholeTurn);
+            } else {
+                put(stats, "by", "phone");
+                PhoneModels.Entry model = models.active();
+                if (model != null) put(stats, "model", model.name);
+            }
             String movedTo = null, why = null;
             boolean synced = false;
             synchronized (this) {
