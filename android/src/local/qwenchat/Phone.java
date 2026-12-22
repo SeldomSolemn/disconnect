@@ -474,7 +474,8 @@ final class Phone {
                 return Api.json("chat", r.chatCopy());
             }
             case "/context":
-                throw new Api.Failure(409, "This sheet shows the window of the model on the server. The phone's model shows how full its own is under the message box.", null);
+                if (!"GET".equals(method)) break;
+                return context(id);
             case "/compact":
                 throw new Api.Failure(409, "Notes on a long conversation are written by the model on the server. On the phone the oldest messages are left out instead.", null);
             default:
@@ -543,6 +544,203 @@ final class Phone {
             }
             put(chat, "tools", tools);
         }
+    }
+
+    /**
+     * What fills the phone model's window in a chat on the phone, in the shape the server's /context gives, so the
+     * same sheet draws it.
+     *
+     * The total is the one the ring under the message box shows: prompt and reply of the last answer the phone's
+     * model counted. While the model is loaded and idle, the parts are counted with its own chat template: the
+     * conversation as the model is given it, then again without the instructions, without the tools, and with the
+     * messages one by one; each part is what its absence takes away. What the total has beyond those texts (the
+     * template's markers, the last reply's thinking, and the tool calls and results of the last reply, which later
+     * messages do not carry again) is "formatting". When the model is not loaded or is busy, the parts are shared
+     * out by the length of their texts, and the answer says it is not exact.
+     */
+    private JSONObject context(String id) throws Api.Failure {
+        JSONObject data = store.load(id);
+        if (data == null || data.optJSONObject("chat") == null || data.optJSONArray("messages") == null) {
+            throw new Api.Failure(404, "That chat does not exist any more.", null);
+        }
+        JSONObject chat = data.optJSONObject("chat");
+        JSONArray messages = data.optJSONArray("messages");
+
+        // the last answer the phone's model gave and counted, as the ring looks for it
+        JSONObject stats = new JSONObject();
+        for (int i = messages.length() - 1; i >= 0; i--) {
+            JSONObject m = messages.optJSONObject(i);
+            JSONObject s = m == null ? null : m.optJSONObject("stats");
+            if (s != null && "assistant".equals(m.optString("role")) && s.optLong("prompt_tokens", 0) > 0 && "phone".equals(s.optString("by"))) {
+                stats = s;
+                break;
+            }
+        }
+        long nCtx = window;
+        if (nCtx <= 0) nCtx = stats.optLong("n_ctx", 0);
+        if (nCtx <= 0 && models.active() != null) nCtx = models.contextFor(models.active());
+
+        // the conversation as the model is given it: from where it was last cut, stamped and marked as when answering
+        Long start = from.get(id);
+        long first = start == null ? chat.optLong("phone_from", 0) : start;
+        boolean clock = !"off".equals(toolMode("time"));
+        List<String> roles = new ArrayList<>(), said = new ArrayList<>();
+        List<Integer> fileChars = new ArrayList<>();
+        int leftOut = 0, mine = 0;
+        for (int i = 0; i < messages.length(); i++) {
+            JSONObject m = messages.optJSONObject(i);
+            if (m == null) continue;
+            String role = m.optString("role"), text = m.optString("content");
+            boolean user = "user".equals(role);
+            if (user) mine++;
+            if (!user && !"assistant".equals(role) || text.trim().isEmpty()) continue;
+            if (m.optLong("id") < first) {
+                leftOut++;
+                continue;
+            }
+            int files = 0;
+            if (user) {
+                String stored = text;
+                // files were put in front of the message when it was sent (see send())
+                while (text.startsWith("File ")) {
+                    int head = text.indexOf(":\n```\n"), end = head < 0 ? -1 : text.indexOf("\n```\n\n", head);
+                    if (head < 0 || end < 0) break;
+                    text = text.substring(end + 6);
+                }
+                files = stored.length() - text.length();
+                if (clock) stored = stamp(sentAt(id, mine, stored, m.optDouble("created", 0))) + "\n" + stored;
+                if (m.optBoolean("voice")) stored = stored + "\n\n" + VOICE_NOTE;
+                text = stored;
+            }
+            roles.add(role);
+            said.add(text);
+            fileChars.add(files);
+        }
+        // earlier messages longer than the room are shortened for the model, as when answering
+        if (nCtx > 0) {
+            int chars = (int) Math.max(1200, (nCtx - Math.max(256, nCtx / 4)) * 3 / 2);
+            for (int i = 0; i < said.size() - 1; i++) {
+                String text = said.get(i);
+                if (text.length() <= chars) continue;
+                int head = chars * 2 / 3, tail = chars - head;
+                said.set(i, text.substring(0, head).trim() + "\n[… part of this message is left out here …]\n" + text.substring(text.length() - tail).trim());
+            }
+        }
+
+        String own = Api.str(chat, "system_prompt");
+        String system = (own != null ? own : sp.getString("instructions", "")).trim();
+        JSONArray offered = offeredTools();
+        String toolsJson = offered.length() > 0 ? offered.toString() : "";
+
+        long[] part = new long[5]; // instructions, tools, files, your messages, replies
+        boolean exact = false;
+        if (loaded() && reply == null && loading == null && !said.isEmpty()) {
+            exact = countParts(system, toolsJson, roles, said, fileChars, thinking() && LocalLlama.stats().optBoolean("thinking"), part);
+        }
+        if (!exact) {
+            java.util.Arrays.fill(part, 0);
+            part[0] = system.length();
+            part[1] = toolsJson.length();
+            for (int k = 0; k < said.size(); k++) {
+                int files = Math.min(fileChars.get(k), said.get(k).length());
+                if ("user".equals(roles.get(k))) {
+                    part[2] += files;
+                    part[3] += said.get(k).length() - files;
+                } else {
+                    part[4] += said.get(k).length();
+                }
+            }
+        }
+
+        long texts = 0;
+        for (long p : part) texts += p;
+        long counted = stats.optLong("prompt_tokens") + stats.optLong("completion_tokens");
+        long used, formatting = 0;
+        if (counted > 0) {
+            used = counted;
+            if (texts > counted || !exact && texts > 0) {
+                // more text than was counted, or lengths instead of tokens: share the counted total out
+                double f = texts > counted ? counted / (double) texts : 0.92;
+                long sum = 0;
+                for (int i = 0; i < part.length; i++) {
+                    part[i] = Math.round(part[i] * f);
+                    sum += part[i];
+                }
+                texts = sum;
+            }
+            formatting = Math.max(0, counted - texts);
+        } else {
+            used = exact ? texts : 0;
+            if (!exact) java.util.Arrays.fill(part, 0);
+        }
+
+        JSONArray parts = new JSONArray();
+        String[] keys = {"instructions", "tool", "files", "user", "replies"};
+        for (int i = 0; i < keys.length; i++) if (part[i] > 0) parts.put(Api.json("part", keys[i], "tokens", part[i]));
+        if (formatting > 0) parts.put(Api.json("part", "formatting", "tokens", formatting));
+        return Api.json("n_ctx", nCtx, "used", used, "exact", exact && counted > 0, "parts", parts,
+                "reserve", nCtx > 0 ? Math.max(256, nCtx / 4) : 0, "left_out", leftOut, "notes", 0, "can_compact", false);
+    }
+
+    /** When your message number {@code mine} was sent, as Reply.sent works it out, without recording anything new. */
+    private long sentAt(String chatId, int mine, String text, double created) {
+        long[] known = stamps.get(chatId + ":" + mine);
+        if (known != null && known[0] == text.hashCode()) return known[1];
+        return created > 0 ? (long) (created * 1000) : System.currentTimeMillis();
+    }
+
+    /** Tokens of the prompt for the instructions, the first {@code n} messages and the tools; -1 when it cannot be told. */
+    private static long countPrompt(String system, List<String> roles, List<String> said, int n, String toolsJson, boolean think) {
+        JSONArray all = new JSONArray();
+        if (!system.isEmpty()) all.put(Api.json("role", "system", "content", system));
+        boolean asked = false; // whether one of your messages is in it
+        for (int i = 0; i < n; i++) {
+            all.put(Api.json("role", roles.get(i), "content", said.get(i)));
+            asked |= "user".equals(roles.get(i));
+        }
+        // some templates refuse a conversation without a question in it: an empty one of yours stands in for it
+        if (!asked) all.put(Api.json("role", "user", "content", ""));
+        JSONObject measured = LocalLlama.template(all.toString(), toolsJson, think);
+        return measured.has("tokens") ? measured.optLong("tokens") : -1;
+    }
+
+    /** Fills {@code part} with token counts from the model's template. False when the template could not count. */
+    private static boolean countParts(String system, String toolsJson, List<String> roles, List<String> said,
+                                      List<Integer> fileChars, boolean think, long[] part) {
+        java.util.Arrays.fill(part, 0);
+        int n = said.size();
+        long full = countPrompt(system, roles, said, n, toolsJson, think);
+        long noSystem = system.isEmpty() ? full : countPrompt("", roles, said, n, toolsJson, think);
+        long noTools = toolsJson.isEmpty() ? full : countPrompt(system, roles, said, n, "", think);
+        long none = countPrompt(system, roles, said, 0, toolsJson, think);
+        if (full < 0 || noSystem < 0 || noTools < 0 || none < 0) return false;
+        part[0] = Math.max(0, full - noSystem);
+        part[1] = Math.max(0, full - noTools);
+        long before = none;
+        for (int k = 1; k <= n; k++) {
+            long upto = k == n ? full : countPrompt(system, roles, said, k, toolsJson, think);
+            if (upto < 0) return false;
+            long grew = Math.max(0, upto - before);
+            before = upto;
+            String text = said.get(k - 1);
+            if (!"user".equals(roles.get(k - 1))) {
+                part[4] += grew;
+                continue;
+            }
+            int files = Math.min(fileChars.get(k - 1), text.length());
+            long fileTokens = 0;
+            if (files > 0 && grew > 0) {
+                // the same messages, with this one's files taken out
+                List<String> without = new ArrayList<>(said.subList(0, k));
+                int at = text.indexOf("File ");
+                without.set(k - 1, at < 0 ? text : text.substring(0, at) + text.substring(Math.min(text.length(), at + files)));
+                long less = countPrompt(system, roles, without, k, toolsJson, think);
+                if (less >= 0) fileTokens = Math.max(0, Math.min(grew, upto - less));
+            }
+            part[2] += fileTokens;
+            part[3] += grew - fileTokens;
+        }
+        return true;
     }
 
     private JSONObject delete(String id) throws Api.Failure {
