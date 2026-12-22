@@ -1,0 +1,68 @@
+# Requests for `host_test --tools MODEL.gguf N_CTX TOOLS.json tests/tool-requests.txt`: the tool each should lead
+# to, a bar, and what you would say. Words after the tool's name have to be in its arguments (a/b: either of
+# them). "none": no tool should be called. "3x" in front asks three times.
+# The tools file is the list as the app offers it; android/README.md says how to print it.
+
+# what is playing, and the volume
+3x media_control pause/stop | Pause the music
+3x media_control next/skip | Skip this song
+media_control next/skip | Next track
+media_control prev/back | Go back to the previous track
+media_control play/resume | Resume playback
+media_control play/resume | Play
+media_control pause/stop | Stop the music
+3x media_control song/what/playing | What song is this?
+media_control song/what/playing | What's playing right now?
+3x set_volume up | Turn the volume up
+set_volume 40 | Set the volume to 40 percent
+set_volume | Mute the sound
+set_volume down/low/quiet | It's too loud, turn it down
+
+# the light, apps, the calendar
+3x set_flashlight true | Turn on the flashlight
+set_flashlight false | Flashlight off
+set_flashlight false | Turn off the flashlight
+set_flashlight true | I need some light, turn the torch on
+3x open_app spotify | Open Spotify
+open_app camera | Launch the camera
+open_app calculator | Open the calculator
+open_app | Open my email app
+3x create_event dentist fri | Add dentist appointment on Friday at 3pm to my calendar
+create_event tomorrow | Put lunch with Dana in my calendar for tomorrow at noon
+create_event 30 jan/01-05 | Schedule a team meeting on January 5th at 10am for 30 minutes
+
+# calls and text messages, by name and by number
+3x send_sms Sam late | Text Sam that I'm running 10 minutes late
+send_sms Mom birthday | Send a message to Mom saying happy birthday
+send_sms 0134 way | Text 212-555-0134: on my way
+3x call_phone Mom | Call Mom
+call_phone 0134 | Call 212-555-0134
+call_phone Alex | Phone Alex Kim
+call_phone Sam | Give Sam a call
+lookup_contact Sam | What's Sam's phone number?
+
+# what was there before
+set_timer 300 | Set a 5 minute timer for pasta
+set_alarm 6 30 | Wake me up at 6:30 tomorrow
+set_alarm 7 | Set an alarm for 7am
+open_directions airport | Directions to the airport
+open_directions Main | Navigate to 123 Main Street
+get_weather Chicago | What's the weather in Chicago?
+get_weather | Is it going to rain today?
+read_calendar | What's on my calendar tomorrow?
+get_device_status | How much battery do I have left?
+web_search SpaceX | What is the latest news about SpaceX?
+2x ask_desktop nginx | Write a Python script to parse nginx access logs
+ask_desktop | Prove that the square root of 2 is irrational
+ask_desktop | Compare PostgreSQL and SQLite for a small web app, in detail
+ask_desktop | Design a rate limiter for an API and explain the trade-offs
+get_location | Where am I right now?
+3x get_time | What time is it?
+2x get_time | What day is it today?
+
+# nothing asked of the phone: no call
+none | Thanks, that's all
+none | What's the capital of France?
+none | Tell me a joke about flashlights
+none | I love this song
+none | How do I make my music sound better?

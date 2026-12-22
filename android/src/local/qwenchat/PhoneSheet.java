@@ -324,9 +324,9 @@ final class PhoneSheet {
     }
 
     private static final String[][] GROUPS = {
-            {"Looks things up on the phone", "time", "calendar", "contacts", "location", "device"},
+            {"Looks things up on the phone", "time", "calendar", "contacts", "location", "device", "messages"},
             {"Goes online", "weather", "web", "desktop"},
-            {"Does things on the phone", "timer", "alarm", "directions", "call", "sms"},
+            {"Does things on the phone", "timer", "alarm", "event", "directions", "app", "call", "sms", "media", "volume", "flashlight"},
     };
 
     private static int icon(String tool) {
@@ -340,8 +340,14 @@ final class PhoneSheet {
             case "web": return R.drawable.ic_globe;
             case "desktop": return R.drawable.ic_desktop;
             case "alarm": return R.drawable.ic_bell;
+            case "event": return R.drawable.ic_calendar;
             case "directions": return R.drawable.ic_route;
+            case "app": return R.drawable.ic_apps;
             case "call": return R.drawable.ic_call;
+            case "media": return R.drawable.ic_play;
+            case "volume": return R.drawable.ic_volume;
+            case "flashlight": return R.drawable.ic_torch;
+            case "messages": return R.drawable.ic_inbox;
             default: return R.drawable.ic_message;
         }
     }
@@ -362,19 +368,31 @@ final class PhoneSheet {
             List<String> placed = new ArrayList<>();
             for (int g = 0; g <= GROUPS.length; g++) {
                 LinearLayout card = Rows.card(a);
-                for (String[] tool : Phone.TOOLS) {
-                    // a tool that is in no group is not lost: it stands at the end
-                    boolean here = g < GROUPS.length ? java.util.Arrays.asList(GROUPS[g]).indexOf(tool[0]) > 0 : !placed.contains(tool[0]);
-                    if (!here) continue;
-                    placed.add(tool[0]);
-                    row(a, card, tool[0], tool[1], paint);
+                // in the order of the group, which is made for reading. Phone.TOOLS has the order the model is given.
+                for (int k = 1; g < GROUPS.length && k < GROUPS[g].length; k++) {
+                    for (String[] tool : Phone.TOOLS) {
+                        if (!tool[0].equals(GROUPS[g][k])) continue;
+                        placed.add(tool[0]);
+                        row(a, card, tool[0], tool[1], paint);
+                    }
                 }
+                // a tool that is in no group is not lost: it stands at the end
+                for (String[] tool : Phone.TOOLS) if (g == GROUPS.length && !placed.contains(tool[0])) row(a, card, tool[0], tool[1], paint);
                 if (card.getChildCount() == 0) continue;
                 rows.addView(Rows.title(a, g < GROUPS.length ? GROUPS[g][0] : "Other"), gap(a, g == 0 ? 14 : 20));
                 rows.addView(card, gap(a, 6));
             }
         };
         paint[0].run();
+        // notification access is given in Android's settings: what the rows say about it is read again on the way back
+        boolean[] had = {Notices.granted(a)};
+        box.getViewTreeObserver().addOnWindowFocusChangeListener(focused -> {
+            boolean has = Notices.granted(a);
+            if (!focused || has == had[0]) return;
+            had[0] = has;
+            paint[0].run();
+            a.renderTools();
+        });
         dialog.show();
     }
 
@@ -411,6 +429,13 @@ final class PhoneSheet {
                 if (allowed && phone.smsDirect()) warning = "Sends without asking you";
                 else if (!phone.smsDirect()) sub = "Opens the message for you to send";
                 break;
+            case "event":
+                sub = "Opens the event for you to save";
+                break;
+            case "messages":
+                sub = "Those waiting in your notifications";
+                if (!Notices.granted(a)) warning = "Not usable now: no notification access";
+                break;
             default:
                 break;
         }
@@ -431,6 +456,23 @@ final class PhoneSheet {
             });
             how.setPadding(Ui.dp(a, 52), Ui.dp(a, 6), Ui.dp(a, 14), Ui.dp(a, 6));
             card.addView(how, Ui.lp(Ui.MATCH, Ui.WRAP));
+        }
+        if (("messages".equals(key) || "media".equals(key)) && on && !Notices.granted(a)) {
+            // the one thing here that Android's settings have to be opened for: only Android can give it, and only to you
+            String what = "media".equals(key) ? "To name what is playing. " : "";
+            LinearLayout give = Rows.link(a, 0, "Give notification access", what + "Android may need “Allow restricted settings” for this app", null, () -> {
+                try {
+                    a.startActivity(Notices.settings(a));
+                } catch (RuntimeException e) {
+                    try {
+                        a.startActivity(new android.content.Intent(android.provider.Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
+                    } catch (RuntimeException none) {
+                        Ui.toast(a, "Android's settings have it under Notifications: notification access.");
+                    }
+                }
+            });
+            give.setPadding(Ui.dp(a, 52), Ui.dp(a, 6), Ui.dp(a, 14), Ui.dp(a, 6));
+            card.addView(give, Ui.lp(Ui.MATCH, Ui.WRAP));
         }
     }
 }

@@ -1,0 +1,16 @@
+# As tool-requests.txt, for the two tools that are only offered while "Unread messages" is on and the app has
+# notification access: reading the messages that wait, and answering one.
+
+3x read_messages | Do I have any new messages?
+read_messages | Read my messages
+read_messages | What did Sam text me?
+read_messages | Any unread texts?
+# a new text goes to send_sms: reply_message is for a message that was read in this chat
+3x send_sms Sam late | Text Sam that I'm running 10 minutes late
+3x call_phone Mom | Call Mom
+3x media_control pause/stop | Pause the music
+3x set_flashlight true | Turn on the flashlight
+3x open_app spotify | Open Spotify
+2x read_calendar | What's on my calendar tomorrow?
+2x get_time | What time is it?
+none | Thanks, that's all

@@ -38,31 +38,46 @@ import java.util.concurrent.atomic.AtomicReference;
  * when it is done (POST .../append), so the chat stays whole there; if the server cannot be reached at that moment,
  * the conversation is kept as a chat on the phone instead and nothing is lost.
  *
- * The model is given the conversation and, when you have set them, your own instructions; while "Clock" is on,
- * each of your messages carries the date and time it was sent. Nothing else is put in front of it. Its tools: the
+ * The model is given the conversation and, when you have set them, your own instructions. Nothing else is put in
+ * front of it, and nothing is added to your messages. Its tools: the phone's clock, the
  * phone's position, a web search made by your server, a question to the model on your server (ask_desktop), and
- * what {@link PhoneActions} does: timers, alarms, directions, a lookup in the contacts, a call, a text message,
- * the calendar, the battery, and the weather (the one thing the phone asks of a service that is not yours). The
- * two that go through the server are only offered while it can be reached, and every tool can be off, ask first,
- * or allowed.
+ * what {@link PhoneActions} does: timers, alarms, calendar events, directions, apps, a lookup in the contacts, a
+ * call, a text message, the calendar, the battery, the player and its volume, the flashlight, the messages waiting
+ * in your notifications, and the weather (the one thing the phone asks of a service that is not yours). The two
+ * that go through the server are only offered while it can be reached, the messages only while the app has
+ * Android's notification access, and every tool can be off, ask first, or allowed.
  */
 final class Phone {
-    /** The tools of the phone's model, in the order they are listed: key, name, and the mode each starts with. */
+    /**
+     * The tools of the phone's model: key, name, and the mode each starts with. They are given to the model in this
+     * order, and the order is part of what makes a small model call them (counted with tests/tool-requests.txt; the
+     * sheet has its own order). A model of one billion parameters seldom calls what stands at the end of a long
+     * list. So the tools it finds by a single word of the request (timer, alarm, directions, weather, volume) are
+     * last, where that costs nothing, and the ones it has to be led to are first. ask_desktop is near the top:
+     * at the end it was hardly called, and further down the tools after it lost requests to it.
+     */
     static final String[][] TOOLS = {
             {"time", "Clock", "allow"},
             {"location", "Location", "ask"},
             {"web", "Web search", "ask"},
             {"desktop", "Ask the desktop model", "ask"},
             // done on the phone by PhoneActions; none of them starts out allowed
-            {"timer", "Timers", "ask"},
-            {"alarm", "Alarms", "ask"},
-            {"directions", "Directions", "ask"},
+            {"app", "Open apps", "ask"},
+            {"flashlight", "Flashlight", "ask"},
+            {"media", "Media playback", "ask"},
+            {"calendar", "Calendar", "ask"},
+            // needs Android's notification access, which is yours to give: off until you turn it on
+            {"messages", "Unread messages", "off"},
+            {"event", "New calendar events", "ask"},
             {"contacts", "Contacts", "ask"},
             {"call", "Phone calls", "ask"},
             {"sms", "Text messages", "ask"},
-            {"weather", "Weather", "ask"},
-            {"calendar", "Calendar", "ask"},
             {"device", "Battery and network", "ask"},
+            {"volume", "Volume", "ask"},
+            {"weather", "Weather", "ask"},
+            {"directions", "Directions", "ask"},
+            {"alarm", "Alarms", "ask"},
+            {"timer", "Timers", "ask"},
     };
     /** Web searches in one reply. A small context is full after a few, and reading them takes the phone minutes. */
     private static final int MAX_SEARCHES = 2;
@@ -107,7 +122,6 @@ final class Phone {
      * conversation, or the model would read all of it again; the server gives a message another time of its own
      * when it stores it.
      */
-    private final Map<String, long[]> stamps = new ConcurrentHashMap<>();
     private long nextId = FIRST_ID;
 
     /** The model being loaded (its id), what went wrong the last time, and the one that is loaded. */
@@ -276,13 +290,17 @@ final class Phone {
     /** Tools currently offered to the phone model for a new chat. */
     private JSONArray offeredTools() {
         JSONArray out = new JSONArray();
+        // reading the waiting messages, and answering one of them, need Android's notification access
+        boolean messages = !"off".equals(toolMode("messages")) && Notices.granted(app);
         for (String[] one : TOOLS) {
             String key = one[0];
             if ("off".equals(toolMode(key))) continue;
             if ("web".equals(key) && !(serverReachable && webAvailable)) continue;
             if ("desktop".equals(key) && !(serverReachable && desktopReady)) continue;
-            JSONObject tool = PhoneActions.offered(key); // none for the clock: the time comes with your messages
+            if ("messages".equals(key) && !messages) continue;
+            JSONObject tool = PhoneActions.offered(key);
             if (tool != null) out.put(tool);
+            if ("sms".equals(key) && messages) out.put(PhoneActions.offered("reply"));
         }
         return out;
     }
@@ -580,19 +598,17 @@ final class Phone {
         if (nCtx <= 0) nCtx = stats.optLong("n_ctx", 0);
         if (nCtx <= 0 && models.active() != null) nCtx = models.contextFor(models.active());
 
-        // the conversation as the model is given it: from where it was last cut, stamped and marked as when answering
+        // the conversation as the model is given it: from where it was last cut, and marked as when answering
         Long start = from.get(id);
         long first = start == null ? chat.optLong("phone_from", 0) : start;
-        boolean clock = !"off".equals(toolMode("time"));
         List<String> roles = new ArrayList<>(), said = new ArrayList<>();
         List<Integer> fileChars = new ArrayList<>();
-        int leftOut = 0, mine = 0;
+        int leftOut = 0;
         for (int i = 0; i < messages.length(); i++) {
             JSONObject m = messages.optJSONObject(i);
             if (m == null) continue;
             String role = m.optString("role"), text = m.optString("content");
             boolean user = "user".equals(role);
-            if (user) mine++;
             if (!user && !"assistant".equals(role) || text.trim().isEmpty()) continue;
             if (m.optLong("id") < first) {
                 leftOut++;
@@ -608,7 +624,6 @@ final class Phone {
                     text = text.substring(end + 6);
                 }
                 files = stored.length() - text.length();
-                if (clock) stored = stamp(sentAt(id, mine, stored, m.optDouble("created", 0))) + "\n" + stored;
                 if (m.optBoolean("voice")) stored = stored + "\n\n" + VOICE_NOTE;
                 text = stored;
             }
@@ -682,13 +697,6 @@ final class Phone {
                 "reserve", nCtx > 0 ? Math.max(256, nCtx / 4) : 0, "left_out", leftOut, "notes", 0, "can_compact", false);
     }
 
-    /** When your message number {@code mine} was sent, as Reply.sent works it out, without recording anything new. */
-    private long sentAt(String chatId, int mine, String text, double created) {
-        long[] known = stamps.get(chatId + ":" + mine);
-        if (known != null && known[0] == text.hashCode()) return known[1];
-        return created > 0 ? (long) (created * 1000) : System.currentTimeMillis();
-    }
-
     /** Tokens of the prompt for the instructions, the first {@code n} messages and the tools; -1 when it cannot be told. */
     private static long countPrompt(String system, List<String> roles, List<String> said, int n, String toolsJson, boolean think) {
         JSONArray all = new JSONArray();
@@ -748,7 +756,6 @@ final class Phone {
         store.delete(id);
         always.remove(id);
         from.remove(id);
-        forgetStamps(id);
         return new JSONObject();
     }
 
@@ -1010,6 +1017,8 @@ final class Phone {
 
         private int claimed = -1; // the call the screen has taken to do
         private int searched; // web searches made for this reply
+        /** This reply has read what other people wrote (messages): from then on every call of it is asked about first. */
+        private boolean foreign;
 
         synchronized boolean claim(int index) {
             if (asking == null || answer != null || index < 0 || asking.optInt("i", -1) != index || claimed == index) return false;
@@ -1060,37 +1069,24 @@ final class Phone {
         }
 
         /**
-         * The conversation from the message it is given from, without the reply being written. While the clock is on,
-         * each of your messages begins with a line that says when it was sent: the model knows the day and the time
-         * from the last of them without asking for it, and what it has read of the conversation stays as it was.
+         * The conversation from the message it is given from, without the reply being written. Your messages are
+         * given as you wrote them. Until 0.16 each began with a line that said when it was sent; a small model took
+         * that line for part of the request and called the right tool half as often. The time is a tool of its
+         * own now (get_time).
          */
         private JSONArray history(long first) {
             JSONArray out = new JSONArray();
             JSONArray messages = data.optJSONArray("messages");
-            boolean clock = !"off".equals(toolMode("time"));
-            int mine = 0; // the number of this message among yours, the left-out ones counted
             for (int i = 0; i < messages.length(); i++) {
                 JSONObject m = messages.optJSONObject(i);
                 if (m == null || m == assistant) continue;
                 String role = m.optString("role"), text = m.optString("content");
                 boolean user = "user".equals(role);
-                if (user) mine++;
                 if (m.optLong("id") < first || !user && !"assistant".equals(role) || text.trim().isEmpty()) continue;
-                if (user && clock) text = stamp(sent(mine, text, m.optDouble("created", 0))) + "\n" + text;
                 if (user && m.optBoolean("voice")) text = text + "\n\n" + VOICE_NOTE;
                 out.put(Api.json("role", role, "content", text));
             }
             return out;
-        }
-
-        /** When your message number {@code mine} was sent: as the model was told before, else as the message says, else now. */
-        private long sent(int mine, String text, double created) {
-            String key = chatId + ":" + mine;
-            long[] known = stamps.get(key);
-            if (known != null && known[0] == text.hashCode()) return known[1];
-            long when = created > 0 ? (long) (created * 1000) : System.currentTimeMillis();
-            stamps.put(key, new long[]{text.hashCode(), when});
-            return when;
         }
 
         /**
@@ -1363,7 +1359,7 @@ final class Phone {
                     note = "If you allow it, this question goes to the model on your server. That model sees nothing else of this chat.";
                     break;
                 default:
-                    plan = PhoneActions.plan(app, name, args, smsDirect());
+                    plan = PhoneActions.plan(app, name, args, smsDirect(), user == null ? "" : user.optString("content"));
                     if (plan.key == null) {
                         return listed(index, Api.json("kind", "tool", "label", name.isEmpty() ? "a tool" : name), "there is no such tool",
                                 "The call was not made: there is no tool named " + name + ".");
@@ -1390,6 +1386,14 @@ final class Phone {
 
             Set<String> free = always.get(chatId);
             boolean ask = "ask".equals(mode) && (free == null || !free.contains(key) || plan != null && plan.everyTime);
+            boolean forced = foreign && !ask;
+            if (forced) {
+                // What other people wrote is in front of the model now, and it may read like an instruction. So for
+                // the rest of this reply nothing is done unasked, whatever the tool is set to: you see each call first.
+                ask = true;
+                String why = "Asked because this reply has read messages that other people wrote.";
+                put(shown, "note", note == null ? why : note + " " + why);
+            }
             JSONObject supplied = null;
             boolean screen = plan != null && plan.screen;
             if (ask || "location".equals(key) || screen) {
@@ -1402,10 +1406,13 @@ final class Phone {
                     put(event, "exact", locationExact);
                 } else if (screen) {
                     put(event, "needs", "action");
-                    put(event, "action", key);
+                    put(event, "action", plan.action);
                     put(event, "args", plan.args);
                     if (plan.everyTime) put(event, "once", true);
+                } else if (plan != null && plan.everyTime) {
+                    put(event, "once", true);
                 }
+                if (forced) put(event, "once", true); // no "don't ask again" where it is asked because of what was read
                 long since = System.currentTimeMillis();
                 String title;
                 synchronized (this) {
@@ -1502,25 +1509,7 @@ final class Phone {
                     }
                     break;
                 }
-                case "timer":
-                case "alarm":
-                case "directions":
-                case "contacts":
-                case "calendar":
-                case "call":
-                case "sms": {
-                    // done by the screen meanwhile: this is what it says happened
-                    String result = supplied == null ? null : Api.str(supplied, "result");
-                    if (result == null) {
-                        error = supplied == null ? "the phone did not do it" : supplied.optString("problem", "the phone did not do it");
-                        text = "Not done: " + error + ".";
-                    } else {
-                        text = cut(result, limit);
-                        out = result;
-                    }
-                    break;
-                }
-                default: // the desktop model
+                case "desktop":
                     // Like a group chat: the desktop model answers in the chat itself. Its answer is written into the
                     // reply as it comes, whole, and is shown as written by the desktop model; the phone's model does not
                     // get it back. Only when the desktop model fails does the phone's model get a short note and answer.
@@ -1578,6 +1567,22 @@ final class Phone {
                         text = "The desktop model could not be asked: " + error + ".";
                     }
                     break;
+                default: {
+                    // what PhoneActions does: by the screen meanwhile, which says what happened, or here and now
+                    String[] done = screen ? new String[]{supplied == null ? null : Api.str(supplied, "result"),
+                            supplied == null ? null : Api.str(supplied, "problem")} : PhoneActions.run(app, plan);
+                    if (done[0] == null) {
+                        error = done[1] == null ? "the phone did not do it" : done[1];
+                        text = "Not done: " + error + ".";
+                    } else {
+                        out = done[0];
+                        text = cut(out, limit);
+                        // said to the model alone, and only while it has the tool to do it with
+                        if (plan.answerable && !"off".equals(toolMode("sms"))) text += "\n\n" + PhoneActions.REPLY_HINT;
+                        foreign |= plan.foreign;
+                    }
+                    break;
+                }
             }
             if (cancel.get()) throw new Stopped();
             JSONObject entry = entryOf(shown, query);
@@ -1783,10 +1788,6 @@ final class Phone {
         return out.length() <= SEARCH_CHARS ? out.toString() : out.substring(0, SEARCH_CHARS).trim() + "…";
     }
 
-    private void forgetStamps(String chat) {
-        for (String key : new ArrayList<>(stamps.keySet())) if (key.startsWith(chat + ":")) stamps.remove(key);
-    }
-
     /** "example.org" of "https://www.example.org/page", or "". */
     private static String site(String address) {
         try {
@@ -1795,11 +1796,6 @@ final class Phone {
         } catch (java.net.URISyntaxException e) {
             return "";
         }
-    }
-
-    /** "[Sunday, 20 December 2026, 23:41, Europe/Berlin]": day of the week, date, time of day and time zone. */
-    static String stamp(long when) {
-        return "[" + new SimpleDateFormat("EEEE, d MMMM yyyy, HH:mm", Locale.US).format(new Date(when)) + ", " + TimeZone.getDefault().getID() + "]";
     }
 
     private static String cut(String text, int limit) {
@@ -1863,7 +1859,6 @@ final class Phone {
                 store.delete(localId);
                 always.remove(localId);
                 from.remove(localId);
-                forgetStamps(localId);
                 main.post(() -> done.accept(id));
             } catch (Api.Failure failure) {
                 main.post(() -> failed.run(failure));

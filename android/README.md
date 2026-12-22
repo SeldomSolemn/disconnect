@@ -12,7 +12,11 @@ is locked, thinking levels, and start / switch / stop of the model. No browser i
   on the phone can do on the phone: setting alarms and timers, seeing whether the phone is on Wi-Fi, on the
   mobile network or offline, and five that Android asks you about the first time they are needed, namely
   reading contacts, reading the calendar, the approximate location (for the weather where you are), placing
-  calls and sending text messages. The microphone, which Android also asks about, for talking to the model:
+  calls and sending text messages. It may see which apps have an icon on the home screen, to open one by
+  name. Reading the messages that wait in your notifications, answering one, and naming what is playing need
+  Android's *notification access*: no permission the app asks for, but a switch that you turn on in Android's
+  settings if you want those, and the app holds on to it only for the moment of such a call. The app has no
+  permission to read your text messages. The microphone, which Android also asks about, for talking to the model:
   it is open only while its button is held or, after a tap, until you stop talking, and what it hears becomes
   text on the phone itself. No analytics, no crash reporting, no push service, nothing in backups.
   The app connects to your server. The one other place it connects to on its own is open-meteo.com, a free
@@ -136,6 +140,65 @@ against a hash, from github.com/ARM-software/kleidiai), into `build/native/deps`
 (the threads and their cores, KleidiAI, the 8-bit attention memory) is built and checked as above, and the
 choice of cores and the pool of threads are tried with `host_test --cores`; none of it has been run on a
 phone yet, with a model's weights or without, and the KleidiAI kernels cannot be run on the desk machine at all.
+
+### Tools for the phone's model
+
+Whether a small model calls the tool a request needs depends on the words and the order of the list it is
+given, and that can be counted on the desk machine with the model's file:
+
+    ./build.sh
+    tests/tools-json.sh > /tmp/tools.json     # the list as the app offers it; "all" adds the two message tools
+    build/native/cmake-host/bin/host_test --tools MODEL.gguf 4096 /tmp/tools.json tests/tool-requests.txt
+
+`tools-json.sh` needs a phone or an emulator that adb reaches, because the list is made with Android's own
+JSON classes; it runs the app's code from `/data/local/tmp` and installs nothing. `host_test` puts each
+request of the file to the model in a conversation of its own, with the tools and nothing else, and prints
+what the model called. A line of the file names the tool a request should lead to (`none`: no tool), words
+that have to be in the arguments, and the request. `tests/tool-requests.txt` has 76 requests, among them some
+that should lead to no tool ("I love this song"); `tests/tool-requests-messages.txt` has 26 for the list with
+the two message tools. The model does not answer the same way every time, so a count moves by a request or
+two from run to run: run it more than once before believing a difference.
+
+Counted for 0.16.0, on the desk machine's processor:
+
+| Model | Tools | Tokens of the list | Right |
+|---|---|---|---|
+| LFM2.5 1.2B, Q4_K_M | 18 (all but unread messages) | 1,379 | 183 of 228 (three runs: 60, 62 and 61 of 76) |
+| LFM2.5 1.2B, Q4_K_M | 20 | 1,503 | 125 of 152 (two runs), and 26 of 26 of the messages file |
+| Qwen3.5 4B, Q4_K_M | 18 | 1,674 | 65 of 76 (one run) |
+
+For comparison, the twelve tools of 0.15.1 with LFM2.5: 9 of 25 requests for those twelve. What the counting
+changed:
+
+- The line with the time in front of each message is gone (see "Using it"). The same list and requests with
+  that line: 57 of 152; with the time after the message instead: 96; with the clock as a tool: 116. With the
+  line, wherever it stood, the model did not once tell the time from it (0 of 6); the tool it calls every time.
+- The call tool is `call_phone`. As `start_call` LFM2.5 never called it and wrote a text message of its own
+  invention instead. The old name is still understood, for a chat that an earlier version wrote.
+- One tool for media with a list of words to choose from, not five tools, and no free text ("skip" became
+  "pause" there). A tool is described by the words a request would use.
+- A tool at the end of a long list is called less. "Ask the desktop model" lost most of its requests at the
+  end (3 of 10) and kept them near the top (9 of 10), so the tools a single word finds are the ones at the end.
+
+What LFM2.5 1.2B still gets wrong, in the five runs above:
+
+- "What song is this?" and "What's playing right now?": it says it cannot hear music, or opens an app. Never
+  right in 20 tries. "Pause the music" and "Skip this song" were right every time.
+- "Go back to the previous track": it calls the media tool with "skip", 5 of 5, and for "Next track" once with
+  "play". The phone goes by your own words there (see "Using it"), so this is wrong in the count and right on
+  the phone.
+- "Give Sam a call" and "Phone Alex Kim": right in 3 of 10 tries. In 3 it wrote a text message of its own
+  invention (the question before every message shows it), in 4 it asked for the number. "Call Mom" was right
+  in 14 of 15.
+- "I need some light, turn the torch on" (it reads the battery instead, 5 of 5) and "Where am I right now?"
+  (it asks for the time and names a city from the time zone, 5 of 5).
+- A tool where none was asked for: "I love this song" led to the media tool (play) in 2 of 5 and to the
+  desktop model in 2, "Thanks, that's all" to the clock in 1 of 5.
+
+Qwen3.5 4B got all of those right in its run but "I love this song", where it asked the player what is
+playing. Its other ten misses are of two kinds: a lookup in the contacts first, where a call or a message to a
+name was asked for (6; what it does after the lookup is not counted), and a long question it answered itself
+where the desktop model was meant (4).
 
 ### The voice's files
 
@@ -285,11 +348,13 @@ To try it at the desk without any proxy:
     given to the server when the reply is done; if the server cannot be reached then, the conversation goes on
     as a chat on the phone and nothing is lost.
   - The model is given the conversation and your instructions (the chat's, or the general ones from Settings as
-    last seen). While *Clock* is on in its tools, each of your messages is given to it with a first line that
-    says when it was sent, like `[Monday, 21 December 2026, 08:15, Europe/Berlin]`, so it knows the day and the
-    time without asking; the line is not shown in the chat and not stored with the message. Nothing else is
-    put in front of it. "Thinking" in the message box is On or Off for it.
+    last seen). Nothing else is put in front of it, and nothing is added to your messages. "Thinking" in the
+    message box is On or Off for it.
   - Its tools ("Tools" in the message box while it is chosen) are the phone's own choices, for every chat:
+    the *clock* (the day, the date, the time and the time zone, when the model asks for them. Until 0.16 the
+    time stood in a line in front of each of your messages instead; a model of one billion parameters took
+    that line for part of the request: with it LFM2.5 1.2B called the right tool for 57 of 152 requests, with
+    the clock as a tool for 116);
     the *location* (coordinates and time zone, rounded to about a kilometre unless exact
     coordinates are chosen; nothing is looked up); *web search*, made by your server; and *Ask the desktop
     model*, with which the phone's model puts a question to the model on your server and works with the answer.
@@ -303,7 +368,10 @@ To try it at the desk without any proxy:
     it can search twice in one reply; a third search is not made, and it is told to answer with what it has or
     to ask the desktop model. The list of tools itself is read before every conversation: each tool is
     described in one short sentence, and a tool that is turned off is not in the list at all, so turning off
-    what you do not use makes the first reply start sooner.
+    what you do not use makes the first reply start sooner. With everything on, the list is about 1,400 tokens
+    for LFM2.5. Its order and its words are chosen by what a small model does with them: one seldom calls what
+    stands at the end of a long list, so the tools it finds by a single word of the request (timer, alarm,
+    directions, weather) are last. "Tools for the phone's model" under Build says how that is counted.
   - Three tools that read something: the *weather* (now, today and tomorrow, in Fahrenheit and miles per
     hour, for a place the model names or, without one, for where the phone last was; this is the one that goes
     to open-meteo.com, see "Permissions" above, and only Android's approximate location is used for it, never
@@ -311,18 +379,49 @@ To try it at the desk without any proxy:
     asks for up to two weeks, at most 15, each as one line with its time, title and place; read on the phone
     and given to the model); and *battery and network* (charge, charging or not, Wi-Fi, mobile network or
     offline). All three start as "Ask first".
-  - It can also do six things on the phone, none of which needs a connection or the server: start a *timer*
-    and set an *alarm* (in the clock app), open *directions* (in the maps app), look a name up in the
-    *contacts* (at most five matches with their numbers, given to the model and kept in the chat), start a
-    *phone call*, and write a *text message*. All six start as "Ask first", and the question shows exactly
-    what would be done: "Set timer: 10 minutes (Pasta)", "Alarm: 6:30 AM", "Call Andrew (+1-555-0100)",
-    "Text Andrew (+1-555-0100): On my way". A call and a message are asked about every time; there is no
-    "Don't ask again" for them. Android's own permission is asked for only when a call you allowed needs
-    it. Without the permission to place calls, the dialer opens with the number and you press call. A message
-    is written into the messaging app for you to send, unless "Send without the messaging app" is turned on under *Text
-    messages* in the tools sheet and Android has given the permission; Android 15 and later may refuse that
-    to an app that did not come from a store until "Allow restricted settings" is chosen for it. These are
-    done while the app is on the screen: a tool set to "Allow" waits until you open the app.
+  - It can also do things on the phone, none of which needs a connection or the server. All of them start as
+    "Ask first", and the question shows exactly what would be done: "Set timer: 10 minutes (Pasta)", "Alarm:
+    6:30 AM", "New event: Dentist · Fri 25 Dec 2026, 3:00 PM–4:00 PM", "Open Clock", "Skip to the next track",
+    "Call Andrew (+1-555-0100)", "Text Andrew (+1-555-0100): On my way".
+    - A *timer* and an *alarm* (in the clock app), *directions* (in the maps app), and a *new calendar event*:
+      the calendar app opens with the event filled in, and you save it there. The model gives the day in your
+      words ("friday 15:00", "tomorrow at noon", "9 march") and the phone works out the date against its own
+      clock, since the model does not know what day it is. A date that is past is refused, and the model is
+      told today's.
+    - *Open an app* by its name. Where a name fits several apps, you choose from a list after allowing.
+    - A *phone call* and a *text message*, to a number or to a name in your contacts. The name is looked up
+      by the phone, not by the model, so no lookup has to come first (looking a name up in the *contacts* is
+      still a tool of its own: at most five matches with their numbers, given to the model and kept in the
+      chat). Once Android lets the app read the contacts, the question names the person and the number. Where
+      several numbers fit, two people called Sam or a mobile and a work number, it says how many, and you
+      choose from a list after allowing; for a text message a person's mobile numbers are the ones offered.
+      Before Android has given the permission, it asks for it after you allow the call, and you are then shown
+      the number before anything is done with it. A call and a message are asked about every time; there is no
+      "Don't ask again" for them. Without the permission to place calls, the dialer opens with the number and
+      you press call. A message is written into the messaging app for you to send, unless "Send without the
+      messaging app" is turned on under *Text messages* in the tools sheet and Android has given the
+      permission; Android 15 and later may refuse that to an app that did not come from a store until "Allow
+      restricted settings" is chosen for it.
+    - *Media playback*: pause, resume, next and previous for whatever is playing, sent the way the buttons of
+      a headset send them, and what is playing. Without notification access the app can tell whether something
+      plays; with it, the title, the artist and the app. A small model often calls the tool and then picks the
+      wrong one of its five words; where your own message names one thing plainly ("Next track"), that is what
+      is done, and the question shows it. The *volume* of media (0 to 100, up, down, mute; what Android set is
+      read back and told to the model), and the *flashlight*, which goes out when the app is closed.
+    - *Unread messages*, off until you turn it on, and offered to the model only while the app has Android's
+      notification access (the row has the way there; Android 15 and later may want "Allow restricted
+      settings" for an app that did not come from a store, which it offers after one refused try). The model
+      is given the messages that wait in your notifications, the newest ten at most, from whichever apps put
+      them there: text messages, RCS chats and messengers alike. It is not your message history: the app does
+      not ask for the permission to read text messages, which on Android 17 would show little of an RCS chat
+      anyway. With it comes *answering* one of them, handed to the app that showed the message the way a car
+      or a watch hands it over, and asked about every time, like a text message. After a reply has read
+      messages, every further call in that reply is asked about first, whatever its tool is set to: what
+      other people wrote is in front of the model then, and it may read like an instruction.
+
+    What opens another app (timer, alarm, event, directions, app, call, message) is done while the app is on
+    the screen: a tool set to "Allow" waits until you open the app. The player, the volume, the light and the
+    messages need no screen.
   - Files attached to a message for the phone's model become part of the message's text. Skills, running code,
     tool servers, notes on long conversations and the context sheet belong to the server's model. Files that
     were attached to earlier messages of a server's chat are not shown to the phone's model.
@@ -405,8 +504,14 @@ That build is debuggable and is not meant for the phone.
       Phone.java          replies from the on-device model, in the shapes the server uses; its tools; where its chats go
       PhoneModels.java    model files: the server's list, download in parts, SHA-256 check, import
       PhoneSheet.java     the phone's part of the model sheet, and the tools of the phone's model
-      PhoneActions.java   what the phone's model does on the phone: timer, alarm, directions, contacts, call, text message,
-                          calendar, battery and network, and the weather; and how each tool is described to the model
+      PhoneActions.java   what the phone's model does on the phone: timer, alarm, event, directions, apps, contacts, call,
+                          text message, the player, volume, flashlight, unread messages, calendar, battery and network,
+                          and the weather; and how each tool is described to the model
+      Notices.java        Android's notification access, held for the moment of a call: the messages that wait, an
+                          answer to one, what is playing
+      When.java  Names.java  Meant.java
+                          reading what the model wrote: a day and a time, a name among contacts or apps, a word for
+                          the player or the volume
       PhoneService.java   keeps a download or a reply on the phone going while the app is off the screen
       LocalStore.java     chats kept on the phone
       Voice.java          talking with the model: the microphone, what was said as text, the answer read aloud
@@ -426,5 +531,6 @@ That build is debuggable and is not meant for the phone.
                           voice.cpp, voice_jni.cpp: whisper.cpp and the Phonon voice
     tests/                small programs that try the parts without Android in them on this computer:
                           javac -d /tmp/t src/local/qwenchat/Speakable.java tests/SpeakableTest.java && java -cp /tmp/t local.qwenchat.SpeakableTest
-                          (likewise SpeechGate, ChatDates, WeatherPlace)
+                          (likewise SpeechGate, ChatDates, WeatherPlace, When, Names, Meant)
+                          tool-requests.txt, tools-json.sh: see "Tools for the phone's model" under Build
     res/                  colours (light and dark), icons, network and backup rules

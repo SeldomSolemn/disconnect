@@ -9,10 +9,15 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.content.ContentUris;
 import android.database.Cursor;
+import android.hardware.camera2.CameraAccessException;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraManager;
 import android.location.Location;
 import android.location.LocationManager;
+import android.media.AudioManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -21,11 +26,13 @@ import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.AlarmClock;
 import android.provider.CalendarContract;
 import android.provider.ContactsContract;
 import android.telephony.SmsManager;
 import android.text.format.DateFormat;
+import android.view.KeyEvent;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -43,29 +50,40 @@ import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Date;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * What the model on the phone can do on the phone for you: start a timer, set an alarm, open directions, look a
- * number up in your contacts, start a call, write a text message.
+ * What the model on the phone can do on the phone for you: start a timer, set an alarm, put an event into the
+ * calendar, open directions or an app, look a number up in your contacts, start a call, write a text message, read
+ * and answer the messages waiting in your notifications, pause the music, change its volume, switch the light.
  *
- * Each of these is handed to an app that is on the phone already (the clock, the maps app, the dialer, the
- * messaging app) or read from the phone itself (contacts, calendar, battery, connection). One of them opens a
- * connection: the weather is asked of open-meteo.com, which is told the place it is asked about and nothing else.
+ * Each of these is handed to an app that is on the phone already (the clock, the calendar, the maps app, the
+ * dialer, the messaging app, the player) or read from the phone itself (contacts, calendar, battery, connection,
+ * notifications). One of them opens a connection: the weather is asked of open-meteo.com, which is told the place
+ * it is asked about and nothing else.
  *
  * A call of the model goes two steps. {@link #plan} reads what the model wrote and says in a line what would be
- * done, which is what you are shown before anything happens. {@link #fill} does it, from the screen, once you
- * have allowed it (or at once, for a tool set to "Allow"), and reports what happened for the model to read.
- * Android's permissions (contacts, calls, text messages) are asked for only then, by Android itself.
+ * done, which is what you are shown before anything happens. Then it is done, once you have allowed it (or at
+ * once, for a tool set to "Allow"), and what happened is reported for the model to read: by {@link #fill}, from
+ * the screen, where another app is opened or Android may have to be asked for a permission (contacts, calls,
+ * text messages: asked for only then, by Android itself), and by {@link #run} on the reply's own thread where
+ * nothing of the screen is needed (the player, the volume, the light, the notifications).
  */
 final class PhoneActions {
     static final int REQUEST = 72;
     /** A text message that was handed to the phone gets this long to be reported as sent. */
     private static final long SMS_WAIT_MS = 12_000;
     private static final int MAX_CONTACTS = 5;
+    /** So many numbers or apps are offered when a name fits several. */
+    private static final int MAX_CHOICES = 8;
+    /** A player gets this long to say that it plays, or has stopped. */
+    private static final long PLAYER_WAIT_MS = 1500;
+    /** What the model reads under messages that can be answered. Said there and not in the tool's description, which it reads every time. */
+    static final String REPLY_HINT = "To answer one, call reply_message with the sender's name.";
     private static final int MAX_EVENTS = 15, MAX_EVENTS_CHARS = 1200;
     /** The weather service waits this long for a connection and for an answer. */
     private static final int WEATHER_TIMEOUT_MS = 10_000;
@@ -75,30 +93,45 @@ final class PhoneActions {
     private static final String[] DAY_NAMES = {"sun", "mon", "tue", "wed", "thu", "fri", "sat"}; // Calendar.SUNDAY is 1
     private static final String[] DAY_SHOWN = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
 
-    /** The tools as the model calls them, each with its key in {@link Phone#TOOLS}. */
+    /**
+     * The tools as the model calls them, each with its key in {@link Phone#TOOLS}. A third word is what the tool does
+     * where that is not the key: answering a message is governed by the same choice as writing one.
+     */
     private static final String[][] NAMES = {
             {"set_timer", "timer"},
             {"set_alarm", "alarm"},
+            {"create_event", "event"},
             {"open_directions", "directions"},
             {"lookup_contact", "contacts"},
-            {"start_call", "call"},
+            {"call_phone", "call"},
+            {"start_call", "call"}, // its name before 0.16: still read where a chat has it
             {"send_sms", "sms"},
+            {"reply_message", "sms", "reply"},
+            {"read_messages", "messages"},
             {"get_weather", "weather"},
             {"read_calendar", "calendar"},
             {"get_device_status", "device"},
-            // these two have their own code in Phone.java; they are listed for offered() to be asked by one key
+            {"media_control", "media"},
+            {"set_volume", "volume"},
+            {"set_flashlight", "flashlight"},
+            {"open_app", "app"},
+            // these four have their own code in Phone.java; they are listed for offered() to be asked by one key
+            {"get_time", "time"},
             {"get_location", "location"},
             {"web_search", "web"},
             {"ask_desktop", "desktop"},
     };
-    /** What {@link #plan} and {@link #fill} know how to do: the keys above without the last three. */
+    /** What {@link #plan}, {@link #fill} and {@link #run} know how to do: the keys above without the last four. */
     private static final Set<String> ACTIONS = new LinkedHashSet<>(java.util.Arrays.asList(
-            "timer", "alarm", "directions", "contacts", "call", "sms", "weather", "calendar", "device"));
+            "timer", "alarm", "event", "directions", "contacts", "call", "sms", "messages", "weather", "calendar", "device",
+            "media", "volume", "flashlight", "app"));
 
     /** A call of the model as it was understood. */
     static final class Plan {
         /** The tool's key in {@link Phone#TOOLS}. */
         String key;
+        /** What it does, as {@link #fill} and {@link #run} know it: the key, but for the one key that has two tools. */
+        String action;
         /** What would be done, as you are shown it: "Set timer: 10 minutes (Pasta)". */
         String title;
         /** What allowing it leads to, where the title does not say it all. May be null. */
@@ -111,9 +144,14 @@ final class PhoneActions {
         boolean everyTime;
         /**
          * It is done from the screen ({@link #fill}): another app is opened, or Android may have to be asked for a
-         * permission. False for what the reply does on its own thread: the weather of a named place, the battery.
+         * permission. False for what the reply does on its own thread: the weather of a named place, the battery,
+         * and what {@link #run} does.
          */
         boolean screen = true;
+        /** Set by {@link #run}: what was read was written by other people (messages), not by you or the phone. */
+        boolean foreign;
+        /** Set by {@link #run}: one of the messages that were read can be answered with reply_message. */
+        boolean answerable;
     }
 
     private interface Done {
@@ -132,18 +170,31 @@ final class PhoneActions {
         return null;
     }
 
+    private static String actionOf(String tool) {
+        for (String[] name : NAMES) if (name[0].equals(tool)) return name[name.length - 1];
+        return null;
+    }
+
     static boolean isAction(String key) {
         return ACTIONS.contains(key);
     }
 
     // ---- what the model is told there is -------------------------------------------------------
     /**
-     * A tool of the phone's model as it is offered to the model, by its key in {@link Phone#TOOLS}; null for a key
-     * that is no tool of its own (the clock). The model reads all of these before the first word of every
-     * conversation, on a phone, so each says what it is in one short sentence and names its arguments in a few words.
+     * A tool of the phone's model as it is offered to the model, by its key in {@link Phone#TOOLS}. "reply" is the
+     * second tool of the key "sms": answering a message that read_messages returned. The model reads all of these
+     * before the first word of every conversation, on a phone, so each says what it is in one short sentence and
+     * names its arguments in a few words.
+     *
+     * The words are chosen by what a model of one billion parameters does with them, counted with
+     * tests/tool-requests.txt (android/README.md says how). It picks a tool by the words a request shares with
+     * the tool's name and description, so these use the words you would say ("skip", "launch", "like Mom"), and it
+     * takes a name as a contact's only when it is told that a name will do. "start_call" it would not call at all.
      */
     static JSONObject offered(String key) {
         switch (key) {
+            case "time":
+                return function("get_time", "Get the current date and time.", new String[0]);
             case "location":
                 return function("get_location", "Get the phone's coordinates and time zone.", new String[0]);
             case "web":
@@ -176,20 +227,50 @@ final class PhoneActions {
                         "mode", Api.json("type", "string", "enum", new JSONArray(java.util.Arrays.asList("driving", "walking", "bicycling", "transit")),
                                 "description", "Optional, default driving"));
             case "contacts":
-                return function("lookup_contact", "Find a contact's phone number by name.",
+                return function("lookup_contact", "Get the phone number of a contact, like Mom or Sam.",
                         new String[]{"query"},
                         "query", string("Name or part"));
             case "call":
-                return function("start_call", "Call a number the user gave or lookup_contact returned.",
-                        new String[]{"phone_number"},
-                        "phone_number", string("Number to call"),
-                        "name", string("Optional contact name"));
+                return function("call_phone", "Call someone by name, like Mom, or by phone number.",
+                        new String[]{"to"},
+                        "to", string("Name or phone number"));
             case "sms":
-                return function("send_sms", "Text a number the user gave or lookup_contact returned.",
-                        new String[]{"phone_number", "message"},
-                        "phone_number", string("Recipient's number"),
-                        "message", string("Message text"),
-                        "name", string("Optional contact name"));
+                return function("send_sms", "Text someone by name, like Mom, or by phone number.",
+                        new String[]{"to", "message"},
+                        "to", string("Name or phone number"),
+                        "message", string("Message text"));
+            case "reply":
+                return function("reply_message", "Reply to a message that read_messages returned.",
+                        new String[]{"to", "message"},
+                        "to", string("Sender's name"),
+                        "message", string("Reply text"));
+            case "messages":
+                return function("read_messages", "Read the user's new unread messages.", new String[0]);
+            case "event":
+                return function("create_event", "Add an event to the calendar.",
+                        new String[]{"title", "start"},
+                        "title", string("Event name"),
+                        // in your words, which the phone reads against its own clock: the model does not know the date
+                        "start", string("Day and time as said, like tomorrow 15:00 or 9 march 15:00"),
+                        "minutes", integer("Length, default 60"));
+            case "media":
+                // more words than there are things to do: the model takes the one your request has in it
+                return function("media_control", "Pause, play or skip the music or video that is playing, or get what song is playing.",
+                        new String[]{"action"},
+                        "action", Api.json("type", "string", "enum", new JSONArray(java.util.Arrays.asList(
+                                "pause", "play", "skip", "next", "previous", "back", "song"))));
+            case "volume":
+                return function("set_volume", "Set the media volume.",
+                        new String[]{"level"},
+                        "level", string("0-100, or up, down, mute"));
+            case "flashlight":
+                return function("set_flashlight", "Turn the flashlight on or off.",
+                        new String[]{"on"},
+                        "on", Api.json("type", "boolean"));
+            case "app":
+                return function("open_app", "Open or launch an app by name, like Spotify or Camera.",
+                        new String[]{"name"},
+                        "name", string("App name"));
             case "weather":
                 return function("get_weather", "Get current weather and forecast for a city, coordinates, or the phone's current location (omit location for here).",
                         new String[0],
@@ -229,18 +310,24 @@ final class PhoneActions {
 
     // ---- what a call would do ------------------------------------------------------------------
     /**
-     * Reads a call of the model. Nothing is done here. {@code directSms}: text messages are sent by the app
-     * itself ("Direct SMS send" in the tools sheet) instead of being written into the messaging app.
+     * Reads a call of the model. Nothing is done here, and nothing is given to the model: where a name has to be
+     * found first (a contact, an app, a conversation), it is looked for on the phone so that you are shown who or
+     * what is meant, and the model learns of it only once the call has been allowed and made. {@code directSms}:
+     * text messages are sent by the app itself ("Send without the messaging app" in the tools sheet) instead of
+     * being written into the messaging app. {@code asked}: your message that the model is answering, for the one
+     * place where your own words are heard beside the model's (the player). Called on the reply's thread, never on
+     * the main one.
      */
-    static Plan plan(Context c, String tool, JSONObject args, boolean directSms) {
+    static Plan plan(Context c, String tool, JSONObject args, boolean directSms, String asked) {
         Plan p = new Plan();
         p.key = keyOf(tool);
         if (p.key == null) {
             p.problem = "there is no such tool";
             return p;
         }
+        p.action = actionOf(tool);
         try {
-            switch (p.key) {
+            switch (p.action) {
                 case "timer": {
                     Long seconds = number(args, "seconds");
                     if (seconds == null && number(args, "minutes") != null) seconds = number(args, "minutes") * 60;
@@ -313,17 +400,222 @@ final class PhoneActions {
                     break;
                 }
                 case "call": {
-                    String number = phoneNumber(args);
-                    if (number == null) {
-                        p.problem = "a call needs a \"phone_number\" made of digits";
+                    if (!recipient(c, args, p, false)) break;
+                    p.title = "Call " + whom(p.args);
+                    String then = granted(c, Manifest.permission.CALL_PHONE) ? "the call is placed at once."
+                            : "Android asks whether this app may place calls. Without that the dialer opens with the number, and you place the call.";
+                    p.note = unsettled(p.args, false, "If you allow it, " + then, "Then " + then);
+                    p.everyTime = true;
+                    break;
+                }
+                case "event": {
+                    String title = words(args, "title", 100);
+                    for (String key : new String[]{"name", "summary", "event"}) if (title.isEmpty()) title = words(args, key, 100);
+                    if (title.isEmpty()) {
+                        p.problem = "an event needs a \"title\"";
                         break;
                     }
-                    String name = words(args, "name", 60);
-                    p.args.put("phone_number", number);
-                    p.args.put("name", name);
-                    p.title = "Call " + (name.isEmpty() ? number : name + " (" + number + ")");
-                    p.note = granted(c, Manifest.permission.CALL_PHONE) ? "If you allow it, the call is placed at once."
-                            : "If you allow it, Android asks whether this app may place calls. Without that the dialer opens with the number, and you place the call.";
+                    String said = words(args, "start", 60);
+                    for (String key : new String[]{"when", "start_time", "datetime"}) if (said.isEmpty()) said = words(args, key, 60);
+                    if (said.isEmpty()) said = (words(args, "date", 30) + " " + words(args, "time", 30)).trim();
+                    Calendar now = Calendar.getInstance();
+                    When when = When.parse(said, now);
+                    if (when == null) {
+                        Calendar example = (Calendar) now.clone();
+                        example.add(Calendar.DAY_OF_YEAR, 1);
+                        p.problem = "an event needs \"start\": a day and a time, written like " + new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(example.getTime())
+                                + " 15:00, or like tomorrow 15:00";
+                        break;
+                    }
+                    Calendar today = (Calendar) now.clone();
+                    today.set(Calendar.HOUR_OF_DAY, 0);
+                    today.set(Calendar.MINUTE, 0);
+                    today.set(Calendar.SECOND, 0);
+                    today.set(Calendar.MILLISECOND, 0);
+                    if (when.start.before(today)) {
+                        // the model does not know the date, and one it makes up is in a year gone by: it is told today's
+                        p.problem = "that day is past: today is " + new SimpleDateFormat("EEEE, d MMMM yyyy", Locale.US).format(now.getTime())
+                                + ". Give \"start\" as the day was said, like tomorrow 15:00";
+                        break;
+                    }
+                    Long minutes = number(args, "minutes");
+                    for (String key : new String[]{"duration", "length", "duration_minutes"}) if (minutes == null) minutes = number(args, key);
+                    When until = When.parse(words(args, "end", 60), when.start); // "end": "16:30" is the next 16:30 after the start
+                    if (minutes == null && until != null && !until.allDay && !when.allDay && until.start.after(when.start)) {
+                        minutes = (until.start.getTimeInMillis() - when.start.getTimeInMillis()) / 60_000;
+                    }
+                    // "minutes": 0 is how a small model writes that no length was said
+                    long length = minutes == null || minutes <= 0 ? 60 : Math.max(5, Math.min(7 * 24 * 60, minutes));
+                    String location = words(args, "location", 120);
+                    long begin = when.start.getTimeInMillis(), end = begin + length * 60_000;
+                    if (when.allDay) {
+                        // a calendar keeps a whole day as that day in UTC. Noon of it in UTC is that day whichever
+                        // way the calendar app reads the time, in UTC or in the phone's own zone.
+                        Calendar utc = Calendar.getInstance(TimeZone.getTimeZone("UTC"));
+                        utc.clear();
+                        utc.set(when.start.get(Calendar.YEAR), when.start.get(Calendar.MONTH), when.start.get(Calendar.DAY_OF_MONTH), 12, 0, 0);
+                        begin = end = utc.getTimeInMillis();
+                    }
+                    p.args.put("title", title);
+                    p.args.put("begin", begin);
+                    p.args.put("end", end);
+                    p.args.put("all_day", when.allDay);
+                    p.args.put("location", location);
+                    Calendar last = (Calendar) when.start.clone();
+                    last.add(Calendar.MINUTE, (int) length);
+                    String span = new SimpleDateFormat("EEE d MMM yyyy", Locale.US).format(when.start.getTime()) + (when.allDay ? ", all day"
+                            : ", " + clock(c, when.start.get(Calendar.HOUR_OF_DAY), when.start.get(Calendar.MINUTE)) + "–"
+                            + clock(c, last.get(Calendar.HOUR_OF_DAY), last.get(Calendar.MINUTE)));
+                    p.args.put("span", span);
+                    p.title = "New event: " + title + " · " + span + (location.isEmpty() ? "" : " · " + location);
+                    p.note = "If you allow it, the calendar app opens with this event filled in. You save it there.";
+                    break;
+                }
+                case "media": {
+                    String said = words(args, "action", 30);
+                    for (String key : new String[]{"command", "control"}) if (said.isEmpty()) said = words(args, key, 30);
+                    String action = Meant.mediaAction(said);
+                    // "Next track" is often answered with "play" by a small model: where your own words name
+                    // one thing plainly, that is what is done. You are shown it before, like every call.
+                    String heard = Meant.mediaSaid(asked == null ? "" : asked);
+                    if (heard != null) action = heard;
+                    if (action == null) {
+                        p.problem = "\"action\" must be pause, play, next, previous or song";
+                        break;
+                    }
+                    p.args.put("action", action);
+                    p.screen = false;
+                    p.title = "play".equals(action) ? "Resume playback" : "pause".equals(action) ? "Pause playback" : "next".equals(action) ? "Skip to the next track"
+                            : "previous".equals(action) ? "Go back a track" : "toggle".equals(action) ? "Play or pause" : "Check what is playing";
+                    if ("now_playing".equals(action)) {
+                        p.note = Notices.granted(c) ? "If you allow it, the title that is playing is given to the model on this phone. It stays in this chat."
+                                : "Without notification access the app can only tell whether something is playing, not what. Tools on this phone has the switch.";
+                    }
+                    break;
+                }
+                case "volume": {
+                    String said = words(args, "level", 20);
+                    for (String key : new String[]{"volume", "percent", "value"}) if (said.isEmpty()) said = words(args, key, 20);
+                    int level = Meant.volumeLevel(said);
+                    if (level == Meant.VOLUME_UNKNOWN) {
+                        p.problem = "\"level\" must be a number from 0 to 100, or up, down or mute";
+                        break;
+                    }
+                    p.args.put("level", level);
+                    p.screen = false;
+                    p.title = level == Meant.VOLUME_UP ? "Turn the media volume up" : level == Meant.VOLUME_DOWN ? "Turn the media volume down"
+                            : level == 0 ? "Mute the media volume" : "Set the media volume to " + level + "%";
+                    break;
+                }
+                case "flashlight": {
+                    Boolean on = null;
+                    for (String key : new String[]{"on", "state", "enabled", "turn_on", "value"}) if (on == null) on = Meant.truth(args.opt(key));
+                    if (on == null) {
+                        p.problem = "\"on\" must be true or false";
+                        break;
+                    }
+                    p.args.put("on", on);
+                    p.screen = false;
+                    p.title = on ? "Turn the flashlight on" : "Turn the flashlight off";
+                    break;
+                }
+                case "app": {
+                    String said = words(args, "name", 60);
+                    for (String key : new String[]{"app", "app_name", "query"}) if (said.isEmpty()) said = words(args, key, 60);
+                    String name = Names.appName(said);
+                    if (name.isEmpty()) {
+                        p.problem = "\"name\" must be the app's name";
+                        break;
+                    }
+                    List<String[]> apps;
+                    try {
+                        apps = apps(c);
+                    } catch (RuntimeException e) {
+                        p.problem = "the phone's apps could not be listed";
+                        break;
+                    }
+                    List<String> labels = new ArrayList<>();
+                    for (String[] app : apps) labels.add(app[0]);
+                    List<Integer> found = Names.best(labels, name);
+                    if (found.isEmpty()) {
+                        p.problem = "no app named \"" + name + "\" is installed on this phone";
+                        break;
+                    }
+                    JSONArray choices = new JSONArray();
+                    for (int i = 0; i < found.size() && i < MAX_CHOICES; i++) {
+                        String[] app = apps.get(found.get(i));
+                        choices.put(Api.json("name", app[0], "package", app[1], "activity", app[2]));
+                    }
+                    p.args.put("choices", choices);
+                    p.title = "Open " + (choices.length() == 1 ? choices.optJSONObject(0).optString("name") : name);
+                    if (choices.length() > 1) p.note = choices.length() + " apps on this phone fit that name. You choose which one after allowing.";
+                    break;
+                }
+                case "messages": {
+                    String from = words(args, "from", 60);
+                    for (String key : new String[]{"sender", "name"}) if (from.isEmpty()) from = words(args, key, 60);
+                    p.args.put("from", from);
+                    p.screen = false;
+                    p.title = from.isEmpty() ? "Read your unread messages" : "Read your unread messages from " + from;
+                    p.note = "If you allow it, the messages waiting in your notifications (the newest, at most 10) are given to the model on this phone. They stay in this chat.";
+                    if (!Notices.granted(c)) p.problem = "this app has no notification access, which reading messages needs. The user can give it in Tools on this phone";
+                    break;
+                }
+                case "reply": {
+                    String to = words(args, "to", 80), message = args.optString("message").trim();
+                    for (String key : new String[]{"name", "sender", "conversation"}) if (to.isEmpty()) to = words(args, key, 80);
+                    if (message.isEmpty()) message = args.optString("text").trim();
+                    if (to.isEmpty() || message.isEmpty()) {
+                        p.problem = to.isEmpty() ? "a reply needs \"to\": the name of the sender" : "a reply needs its text in \"message\"";
+                        break;
+                    }
+                    if (message.length() > 1000) {
+                        p.problem = "the message is longer than 1000 characters";
+                        break;
+                    }
+                    // the conversations that wait in the notifications and take an answer: one fits the name, or it is not sent
+                    List<Notices.Message> waiting;
+                    try {
+                        waiting = Notices.messages(c);
+                    } catch (Notices.NoAccess none) {
+                        p.problem = none.getMessage();
+                        break;
+                    }
+                    List<Notices.Message> chats = new ArrayList<>();
+                    List<Integer> ranks = new ArrayList<>();
+                    int top = Names.NONE;
+                    for (Notices.Message m : waiting) {
+                        if (!m.canReply) continue;
+                        int rank = Math.max(Names.rank(m.chat, to), Names.rank(m.from, to)), at = -1;
+                        for (int i = 0; i < chats.size(); i++) if (chats.get(i).key.equals(m.key)) at = i;
+                        if (at < 0) {
+                            chats.add(m);
+                            ranks.add(rank);
+                        } else if (rank > ranks.get(at)) {
+                            ranks.set(at, rank);
+                        }
+                        top = Math.max(top, rank);
+                    }
+                    Notices.Message chat = null;
+                    int fitting = 0;
+                    for (int i = 0; top != Names.NONE && i < chats.size(); i++) {
+                        if (ranks.get(i) != top) continue;
+                        chat = chats.get(i);
+                        fitting++;
+                    }
+                    if (fitting != 1) {
+                        // which conversations there are is not said here: that is what read_messages is asked for
+                        p.problem = fitting == 0 ? "no unread message from \"" + to + "\" is waiting to be answered. Call send_sms to write to a contact instead"
+                                : "more than one unread conversation fits \"" + to + "\". Call read_messages and give the sender's full name";
+                        break;
+                    }
+                    p.args.put("key", chat.key);
+                    p.args.put("chat", chat.chat);
+                    p.args.put("app", chat.app);
+                    p.args.put("message", message);
+                    p.screen = false;
+                    p.title = "Reply to " + chat.chat + " in " + chat.app + ": " + message;
+                    p.note = "If you allow it, " + chat.app + " sends this as your answer in that conversation.";
                     p.everyTime = true;
                     break;
                 }
@@ -361,26 +653,24 @@ final class PhoneActions {
                     break;
                 }
                 default: { // a text message
-                    String number = phoneNumber(args);
                     String message = args.optString("message").trim();
-                    if (message.isEmpty()) message = args.optString("text").trim();
-                    if (number == null || message.isEmpty()) {
-                        p.problem = number == null ? "a message needs a \"phone_number\" made of digits" : "a message needs its text in \"message\"";
+                    for (String key : new String[]{"text", "body", "content"}) if (message.isEmpty()) message = args.optString(key).trim();
+                    if (!recipient(c, args, p, true)) break;
+                    if (message.isEmpty()) {
+                        p.problem = "a message needs its text in \"message\"";
                         break;
                     }
                     if (message.length() > 1000) {
                         p.problem = "the message is longer than 1000 characters";
                         break;
                     }
-                    String name = words(args, "name", 60);
-                    p.args.put("phone_number", number);
-                    p.args.put("name", name);
                     p.args.put("message", message);
                     p.args.put("direct", directSms);
-                    p.title = "Text " + (name.isEmpty() ? number : name + " (" + number + ")") + ": " + message;
-                    p.note = !directSms ? "If you allow it, the messaging app opens with this message written. You send it there."
-                            : granted(c, Manifest.permission.SEND_SMS) ? "If you allow it, the message is sent at once."
-                            : "If you allow it, Android asks whether this app may send text messages. Without that the messaging app opens with the message written.";
+                    p.title = "Text " + whom(p.args) + ": " + message;
+                    String then = !directSms ? "the messaging app opens with this message written. You send it there."
+                            : granted(c, Manifest.permission.SEND_SMS) ? "the message is sent at once."
+                            : "Android asks whether this app may send text messages. Without that the messaging app opens with the message written.";
+                    p.note = unsettled(p.args, true, "If you allow it, " + then, "Then " + then);
                     p.everyTime = true;
                     break;
                 }
@@ -389,6 +679,129 @@ final class PhoneActions {
             p.problem = "its arguments could not be read";
         }
         return p;
+    }
+
+    /**
+     * Who a call or a message goes to, put into the plan: "phone_number" and "name" once that is settled. A number
+     * is taken as it was written. A name is looked up in your contacts: one number that fits is the one; of several,
+     * you choose ("choices", shown when you allow the call); and while the app may not read the contacts yet, the
+     * name is kept ("lookup") and found once Android has let it. False, with the plan's problem set, when nobody
+     * can be reached that way.
+     */
+    private static boolean recipient(Context c, JSONObject args, Plan p, boolean forText) throws JSONException {
+        String number = null, name = "";
+        for (String key : new String[]{"to", "phone_number", "number", "phone", "recipient", "contact", "name"}) {
+            String said = words(args, key, 80);
+            if (said.isEmpty()) continue;
+            String digits = Meant.asNumber(said);
+            if (digits != null && number == null) number = digits;
+            else if (digits == null && name.isEmpty()) name = said.length() > 60 ? said.substring(0, 60).trim() : said;
+        }
+        if (number != null) {
+            p.args.put("phone_number", number);
+            p.args.put("name", name);
+            return true;
+        }
+        if (name.isEmpty()) {
+            p.problem = (forText ? "a message" : "a call") + " needs \"to\": a contact's name or a phone number";
+            return false;
+        }
+        p.args.put("to", name);
+        if (!granted(c, Manifest.permission.READ_CONTACTS)) {
+            p.args.put("lookup", true);
+            return true;
+        }
+        List<Names.Number> found;
+        try {
+            found = Names.numbers(people(c, name), name, forText);
+        } catch (RuntimeException e) {
+            p.problem = "the contacts could not be read";
+            return false;
+        }
+        if (found.isEmpty()) {
+            p.problem = nobody(name);
+            return false;
+        }
+        if (found.size() == 1) {
+            p.args.put("phone_number", found.get(0).number);
+            p.args.put("name", found.get(0).name);
+        } else {
+            p.args.put("choices", choices(found));
+        }
+        return true;
+    }
+
+    private static String nobody(String name) {
+        return "no contact named \"" + name + "\" has a phone number. Ask the user for the number";
+    }
+
+    private static JSONArray choices(List<Names.Number> found) {
+        JSONArray out = new JSONArray();
+        for (int i = 0; i < found.size() && i < MAX_CHOICES; i++) {
+            Names.Number one = found.get(i);
+            out.put(Api.json("name", one.name, "phone", one.number, "kind", one.kind));
+        }
+        return out;
+    }
+
+    /** "Sam Lee (212-555-0134)", the number alone, or while it is not settled the name as the model gave it. */
+    private static String whom(JSONObject args) {
+        String number = args.optString("phone_number"), name = args.optString("name");
+        if (number.isEmpty()) return args.optString("to");
+        return name.isEmpty() ? number : name + " (" + number + ")";
+    }
+
+    /** What is said under a call or a message: {@code settled} when the number is known, and otherwise how it gets to be. */
+    private static String unsettled(JSONObject args, boolean forText, String settled, String then) {
+        JSONArray choices = args.optJSONArray("choices");
+        if (choices != null) return choices.length() + " numbers in your contacts fit that name. You choose which one after allowing. " + then;
+        if (args.optBoolean("lookup")) {
+            return "If you allow it, Android asks whether this app may read your contacts, to find the number. You are shown it before "
+                    + (forText ? "anything is sent. " : "any call is placed. ") + then;
+        }
+        return settled;
+    }
+
+    /**
+     * The rows of your contacts whose name or number fits, each with a phone number. Read on the phone; what becomes
+     * of them is {@link Names#numbers}'s to say. A name of several words is also asked for by its first word alone,
+     * since the contacts' own search wants every word to begin a name.
+     */
+    private static List<Names.Number> people(Context c, String query) {
+        List<Names.Number> rows = new ArrayList<>();
+        String first = query.trim().split("\\s+")[0];
+        String[] columns = {ContactsContract.CommonDataKinds.Phone.CONTACT_ID, ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                ContactsContract.CommonDataKinds.Phone.NUMBER, ContactsContract.CommonDataKinds.Phone.TYPE, ContactsContract.CommonDataKinds.Phone.LABEL,
+                ContactsContract.CommonDataKinds.Phone.IS_SUPER_PRIMARY};
+        for (String asked : first.equals(query.trim()) ? new String[]{query} : new String[]{query, first}) {
+            Uri uri = Uri.withAppendedPath(ContactsContract.CommonDataKinds.Phone.CONTENT_FILTER_URI, Uri.encode(asked));
+            try (Cursor found = c.getContentResolver().query(uri, columns, null, null, null)) {
+                while (found != null && found.moveToNext() && rows.size() < 200) {
+                    String name = found.getString(1), number = found.getString(2);
+                    if (name == null || number == null || number.trim().isEmpty()) continue;
+                    int type = found.getInt(3);
+                    CharSequence kind = ContactsContract.CommonDataKinds.Phone.getTypeLabel(c.getResources(), type, found.getString(4));
+                    boolean mobile = type == ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE || type == ContactsContract.CommonDataKinds.Phone.TYPE_WORK_MOBILE
+                            || type == ContactsContract.CommonDataKinds.Phone.TYPE_MMS;
+                    rows.add(new Names.Number(found.getLong(0), name, number.trim(), kind == null ? "" : kind.toString(), mobile, found.getInt(5) != 0));
+                }
+            }
+            if (!rows.isEmpty()) break;
+        }
+        return rows;
+    }
+
+    /** The apps that have an icon in the launcher, this one left out: {name, package, activity}. */
+    private static List<String[]> apps(Context c) {
+        PackageManager manager = c.getPackageManager();
+        List<String[]> out = new ArrayList<>();
+        for (ResolveInfo one : manager.queryIntentActivities(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)) {
+            if (one.activityInfo == null || c.getPackageName().equals(one.activityInfo.packageName)) continue;
+            CharSequence label = one.loadLabel(manager);
+            if (label == null || label.toString().trim().isEmpty()) continue;
+            out.add(new String[]{label.toString().trim(), one.activityInfo.packageName, one.activityInfo.name});
+        }
+        return out;
     }
 
     /** A whole number the model gave as a number or in a string, or null. */
@@ -414,24 +827,6 @@ final class PhoneActions {
         if (value == null || value == JSONObject.NULL) return "";
         String text = String.valueOf(value).replaceAll("\\s+", " ").trim();
         return text.length() > most ? text.substring(0, most).trim() : text;
-    }
-
-    /**
-     * The number as it is dialled and shown: digits with the signs people write between them, or null when it is
-     * not a phone number. Letters are not turned into digits: what you are shown is what is dialled.
-     */
-    private static String phoneNumber(JSONObject args) {
-        String raw = words(args, "phone_number", 40);
-        if (raw.isEmpty()) raw = words(args, "number", 40);
-        if (raw.isEmpty()) raw = words(args, "phone", 40);
-        if (raw.startsWith("tel:") || raw.startsWith("sms:")) raw = raw.substring(4);
-        int digits = 0;
-        for (int i = 0; i < raw.length(); i++) {
-            char ch = raw.charAt(i);
-            if (ch >= '0' && ch <= '9') digits++;
-            else if (!(ch == '+' && i == 0) && " -()./*#".indexOf(ch) < 0) return null;
-        }
-        return digits >= 2 && digits <= 20 ? raw : null;
     }
 
     /** The days as Calendar numbers, in the order of the week; empty for none; null when one is not a day. */
@@ -530,11 +925,20 @@ final class PhoneActions {
                 });
                 break;
             case "call":
-                withPermission(a, Manifest.permission.CALL_PHONE, phone, chatId, index, ok -> call(a, args, ok, done));
+                settle(a, phone, chatId, index, args, false, done,
+                        () -> withPermission(a, Manifest.permission.CALL_PHONE, phone, chatId, index, ok -> call(a, args, ok, done)));
                 break;
             case "sms":
-                if (args.optBoolean("direct")) withPermission(a, Manifest.permission.SEND_SMS, phone, chatId, index, ok -> sms(a, args, ok, done));
-                else sms(a, args, false, done);
+                settle(a, phone, chatId, index, args, true, done, () -> {
+                    if (args.optBoolean("direct")) withPermission(a, Manifest.permission.SEND_SMS, phone, chatId, index, ok -> sms(a, args, ok, done));
+                    else sms(a, args, false, done);
+                });
+                break;
+            case "event":
+                event(a, args, done);
+                break;
+            case "app":
+                app(a, phone, chatId, index, args, done);
                 break;
             case "weather":
                 // only the position comes from here; the reply asks the weather service itself
@@ -585,6 +989,112 @@ final class PhoneActions {
         pending = null;
         if (next != null) next.run();
         return true;
+    }
+
+    /**
+     * Settles who a call or a message goes to, then runs {@code next}: at once when the plan found the number,
+     * after you have chosen when the name fits several, and when the contacts could not be read before, after
+     * Android has let the app and you have seen the number that was found.
+     */
+    private static void settle(Activity a, Phone phone, String chatId, int index, JSONObject args, boolean forText, Done done, Runnable next) {
+        if (!args.optString("phone_number").isEmpty()) {
+            next.run();
+            return;
+        }
+        JSONArray known = args.optJSONArray("choices");
+        if (known != null) {
+            choose(a, phone, chatId, index, args, known, forText, done, next);
+            return;
+        }
+        String name = args.optString("to");
+        withPermission(a, Manifest.permission.READ_CONTACTS, phone, chatId, index, ok -> {
+            if (!ok) {
+                done.done(null, "the app was not given the contacts permission on the phone. Ask the user for the phone number");
+                return;
+            }
+            List<Names.Number> found;
+            try {
+                found = Names.numbers(people(a, name), name, forText);
+            } catch (RuntimeException e) {
+                done.done(null, "the contacts could not be read");
+                return;
+            }
+            if (found.isEmpty()) done.done(null, nobody(name));
+            else choose(a, phone, chatId, index, args, choices(found), forText, done, next); // one number too: you have not seen it yet
+        });
+    }
+
+    /** Asks you which number is meant. Putting the question away sends and calls nothing. */
+    private static void choose(Activity a, Phone phone, String chatId, int index, JSONObject args, JSONArray choices, boolean forText, Done done, Runnable next) {
+        String[][] rows = new String[choices.length()][];
+        for (int i = 0; i < rows.length; i++) {
+            JSONObject one = choices.optJSONObject(i);
+            String kind = one.optString("kind");
+            rows[i] = new String[]{one.optString("name"), (kind.isEmpty() ? "" : kind + " · ") + one.optString("phone")};
+        }
+        try {
+            Ask.pick(a, forText ? "Who gets this message?" : "Who do you want to call?", forText ? args.optString("message") : null, rows, picked -> {
+                if (!phone.held(chatId, index)) return; // the reply was stopped while the question was open
+                JSONObject one = picked < 0 ? null : choices.optJSONObject(picked);
+                if (one == null) {
+                    done.done(null, "the user did not choose a number");
+                    return;
+                }
+                try {
+                    args.put("phone_number", one.optString("phone"));
+                    args.put("name", one.optString("name"));
+                } catch (JSONException ignored) {
+                    // texts are always accepted
+                }
+                next.run();
+            });
+        } catch (RuntimeException e) {
+            done.done(null, "the question could not be shown"); // the screen was closed meanwhile
+        }
+    }
+
+    private static void event(Activity a, JSONObject args, Done done) {
+        String title = args.optString("title"), location = args.optString("location");
+        Intent intent = new Intent(Intent.ACTION_INSERT, CalendarContract.Events.CONTENT_URI)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, args.optLong("begin"))
+                .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, args.optLong("end"))
+                .putExtra(CalendarContract.EXTRA_EVENT_ALL_DAY, args.optBoolean("all_day"))
+                .putExtra(CalendarContract.Events.TITLE, title);
+        if (!location.isEmpty()) intent.putExtra(CalendarContract.Events.EVENT_LOCATION, location);
+        String problem = start(a, intent, "no calendar app on this phone takes new events");
+        done.done(problem != null ? null : "The calendar app was opened with the event filled in: " + title + ", " + args.optString("span")
+                + (location.isEmpty() ? "" : ", at " + location) + ". It is not saved yet: the user has to press save.", problem);
+    }
+
+    private static void app(Activity a, Phone phone, String chatId, int index, JSONObject args, Done done) {
+        JSONArray choices = args.optJSONArray("choices");
+        if (choices == null || choices.length() == 0) {
+            done.done(null, "the call did not say which app");
+            return;
+        }
+        if (choices.length() == 1) {
+            open(a, choices.optJSONObject(0), done);
+            return;
+        }
+        String[][] rows = new String[choices.length()][];
+        for (int i = 0; i < rows.length; i++) rows[i] = new String[]{choices.optJSONObject(i).optString("name"), null};
+        try {
+            Ask.pick(a, "Which app?", null, rows, picked -> {
+                if (!phone.held(chatId, index)) return;
+                if (picked < 0 || choices.optJSONObject(picked) == null) done.done(null, "the user did not choose an app");
+                else open(a, choices.optJSONObject(picked), done);
+            });
+        } catch (RuntimeException e) {
+            done.done(null, "the question could not be shown");
+        }
+    }
+
+    private static void open(Activity a, JSONObject app, Done done) {
+        Intent launch = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                .setClassName(app.optString("package"), app.optString("activity"))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+        String problem = start(a, launch, "that app is not on this phone any more");
+        done.done(problem != null ? null : app.optString("name") + " was opened.", problem);
     }
 
     /** Hands an intent to the app that takes it. Null when that worked, otherwise why not. */
@@ -759,6 +1269,174 @@ final class PhoneActions {
         } catch (RuntimeException e) {
             once.sent(false, "the phone refused to send the message" + (e.getMessage() == null ? "" : " (" + e.getMessage() + ")"));
         }
+    }
+
+    // ---- the player, the volume, the light, the notifications ------------------------------------
+    /**
+     * Does what a call asks for where nothing of the screen is needed, on the reply's own thread, and returns what
+     * the model reads: {what was done, null} or {null, why nothing was}. A call that changes what plays waits a
+     * moment for the player, so that what is reported is what happened and not what was asked for.
+     */
+    static String[] run(Context c, Plan p) {
+        try {
+            switch (p.action) {
+                case "media":
+                    return media(c, p.args.optString("action"));
+                case "volume":
+                    return volume(c, p.args.optInt("level", Meant.VOLUME_UNKNOWN));
+                case "flashlight":
+                    return flashlight(c, p.args.optBoolean("on"));
+                case "messages":
+                    return messages(c, p);
+                case "reply":
+                    Notices.reply(c, p.args.optString("key"), p.args.optString("message"));
+                    return new String[]{"Your answer to " + p.args.optString("chat") + " was handed to " + p.args.optString("app") + ", which sends it.", null};
+                default:
+                    return new String[]{null, "the phone does not know how to do that"};
+            }
+        } catch (Notices.NoAccess none) {
+            return new String[]{null, none.getMessage()};
+        } catch (RuntimeException e) {
+            return new String[]{null, "the phone refused it" + (e.getMessage() == null ? "" : " (" + e.getMessage() + ")")};
+        }
+    }
+
+    /**
+     * Play, pause, next and previous are the keys of a headset, given to Android, which passes them to the player
+     * that has the say right now (and for "play" with nothing open, to the one that played last). No permission is
+     * needed for that. What is playing is another matter: see {@link Notices#players}.
+     */
+    private static String[] media(Context c, String action) {
+        AudioManager audio = (AudioManager) c.getSystemService(Context.AUDIO_SERVICE);
+        if (audio == null) return new String[]{null, "this phone has no sound"};
+        if ("now_playing".equals(action)) return new String[]{nowPlaying(c, audio), null};
+        boolean was = audio.isMusicActive();
+        int code = "play".equals(action) ? KeyEvent.KEYCODE_MEDIA_PLAY : "pause".equals(action) ? KeyEvent.KEYCODE_MEDIA_PAUSE
+                : "next".equals(action) ? KeyEvent.KEYCODE_MEDIA_NEXT : "previous".equals(action) ? KeyEvent.KEYCODE_MEDIA_PREVIOUS : KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE;
+        long now = SystemClock.uptimeMillis();
+        audio.dispatchMediaKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0));
+        audio.dispatchMediaKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, code, 0));
+        // what should come of it: sound for play, silence for pause, and for the others what there was before
+        boolean want = "play".equals(action) || !"pause".equals(action) && ("toggle".equals(action) ? !was : was);
+        boolean skip = "next".equals(action) || "previous".equals(action);
+        long until = SystemClock.uptimeMillis() + PLAYER_WAIT_MS;
+        boolean plays = was;
+        do {
+            try {
+                Thread.sleep(150);
+            } catch (InterruptedException e) {
+                break;
+            }
+            plays = audio.isMusicActive();
+        } while (SystemClock.uptimeMillis() < until && (skip ? SystemClock.uptimeMillis() < until - PLAYER_WAIT_MS / 2 : plays != want));
+        String title = title(c);
+        if (skip) {
+            return new String[]{("next".equals(action) ? "Skipped to the next track." : "Went back a track.") + (title == null ? "" : " Now: " + title + ".")
+                    + (plays ? "" : " Nothing is playing right now, so a player may not have taken it."), null};
+        }
+        if (plays != want) {
+            return new String[]{null, want ? "play was sent, but nothing started playing. A music or video app has to be open first"
+                    : "pause was sent, but something is still playing"};
+        }
+        // a pause with nothing to hear was sent all the same: what plays on a speaker elsewhere is not heard from here
+        if (!plays && !was) return new String[]{"Pause was sent. Nothing seemed to be playing on this phone.", null};
+        return new String[]{plays ? "Playback is on." + (title == null ? "" : " Playing: " + title + ".") : "Playback is paused.", null};
+    }
+
+    /** "Song by Artist in App", when a player says and the app may ask; else null. */
+    private static String title(Context c) {
+        List<Notices.Playing> players = Notices.players(c);
+        if (players == null || players.isEmpty() || players.get(0).title.isEmpty()) return null;
+        Notices.Playing p = players.get(0);
+        return p.title + (p.artist.isEmpty() ? "" : " by " + p.artist) + " in " + p.app;
+    }
+
+    private static String nowPlaying(Context c, AudioManager audio) {
+        List<Notices.Playing> players = Notices.players(c);
+        if (players == null) {
+            return audio.isMusicActive() ? "Something is playing, but this app cannot see what: it has no notification access. The user can give it in Tools on this phone."
+                    : "Nothing is playing right now.";
+        }
+        if (players.isEmpty()) return "Nothing is playing right now.";
+        Notices.Playing p = players.get(0);
+        if (p.title.isEmpty()) return p.playing ? "Something is playing in " + p.app + ". It does not say what." : p.app + " is open and paused.";
+        return (p.playing ? "Playing: " : "Paused: ") + p.title + (p.artist.isEmpty() ? "" : " by " + p.artist) + (p.album.isEmpty() ? "" : ", from " + p.album)
+                + ", in " + p.app + ".";
+    }
+
+    /** The volume of music and video, not of the ringer: changing that one can switch Do Not Disturb, which is not an app's to do. */
+    private static String[] volume(Context c, int level) {
+        AudioManager audio = (AudioManager) c.getSystemService(Context.AUDIO_SERVICE);
+        if (audio == null || audio.isVolumeFixed()) return new String[]{null, "this device's volume cannot be changed by an app"};
+        int max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC), was = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
+        if (max <= 0 || level < Meant.VOLUME_DOWN || level > 100) return new String[]{null, "this device's volume cannot be changed by an app"};
+        int step = Math.max(1, Math.round(max / 10f));
+        int to = level == Meant.VOLUME_UP ? was + step : level == Meant.VOLUME_DOWN ? was - step : Math.round(max * level / 100f);
+        if (level > 0 && to == 0) to = 1; // a few percent is quiet, not silent
+        to = Math.max(0, Math.min(max, to));
+        try {
+            audio.setStreamVolume(AudioManager.STREAM_MUSIC, to, AudioManager.FLAG_SHOW_UI);
+        } catch (SecurityException e) {
+            return new String[]{null, "Android did not let the app change the volume"};
+        }
+        int now = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
+        if (now == was && to != was) {
+            // Android 17 lets an app change the volume only while it is on the screen or has a service in the
+            // foreground, and says nothing when it does not: the model is told what is, not what was asked for
+            return new String[]{null, "Android left the media volume at " + Math.round(100f * was / max) + "%. The user can change it with the volume buttons"};
+        }
+        return new String[]{"The media volume is now " + Math.round(100f * now / max) + "%" + (now == was ? ", as before." : " (it was " + Math.round(100f * was / max) + "%)."), null};
+    }
+
+    /** The light beside the camera on the back. It needs no permission; it goes out when the camera is used, and with this app. */
+    private static String[] flashlight(Context c, boolean on) {
+        CameraManager cameras = (CameraManager) c.getSystemService(Context.CAMERA_SERVICE);
+        try {
+            String light = null;
+            for (String id : cameras == null ? new String[0] : cameras.getCameraIdList()) {
+                CameraCharacteristics about = cameras.getCameraCharacteristics(id);
+                Integer facing = about.get(CameraCharacteristics.LENS_FACING);
+                if (!Boolean.TRUE.equals(about.get(CameraCharacteristics.FLASH_INFO_AVAILABLE))) continue;
+                if (light == null || facing != null && facing == CameraCharacteristics.LENS_FACING_BACK) light = id;
+            }
+            if (light == null) return new String[]{null, "this phone has no flashlight"};
+            cameras.setTorchMode(light, on);
+            return new String[]{on ? "The flashlight is on." : "The flashlight is off.", null};
+        } catch (CameraAccessException e) {
+            return new String[]{null, "the camera is in use, so the light cannot be switched right now"};
+        } catch (RuntimeException e) {
+            return new String[]{null, "the flashlight could not be switched"};
+        }
+    }
+
+    /** The messages that wait in your notifications, one line each, newest first. Read here, given to the model, kept nowhere else. */
+    private static String[] messages(Context c, Plan p) throws Notices.NoAccess {
+        String from = p.args.optString("from");
+        List<Notices.Message> all = Notices.messages(c), kept = new ArrayList<>();
+        Set<String> apps = new LinkedHashSet<>();
+        for (Notices.Message m : all) {
+            if (!from.isEmpty() && Names.rank(m.chat, from) == Names.NONE && Names.rank(m.from, from) == Names.NONE) continue;
+            kept.add(m);
+            apps.add(m.app);
+            p.answerable |= m.canReply;
+        }
+        if (kept.isEmpty()) {
+            p.answerable = false;
+            return new String[]{"No unread messages" + (from.isEmpty() ? "" : " from " + from) + " are waiting in the notifications.", null};
+        }
+        p.foreign = true;
+        SimpleDateFormat time = new SimpleDateFormat("HH:mm", Locale.US), day = new SimpleDateFormat("EEE HH:mm", Locale.US);
+        long today = System.currentTimeMillis() - 20 * 3600_000L;
+        StringBuilder out = new StringBuilder(kept.size() == 1 ? "1 unread message:" : kept.size() + " unread messages, newest first:");
+        for (int i = 0; i < kept.size(); i++) {
+            Notices.Message m = kept.get(i);
+            // who, in which conversation when that is not the same, in which app when there is more than one, and when
+            out.append('\n').append(i + 1).append(". ").append(oneLine(m.from, 40));
+            if (!m.chat.equals(m.from)) out.append(" in ").append(oneLine(m.chat, 40));
+            if (apps.size() > 1) out.append(" (").append(oneLine(m.app, 24)).append(')');
+            out.append(", ").append((m.when >= today ? time : day).format(new Date(m.when))).append(": ").append(m.text);
+        }
+        return new String[]{out.toString(), null};
     }
 
     // ---- calendar, battery, weather ------------------------------------------------------------

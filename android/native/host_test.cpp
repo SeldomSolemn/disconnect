@@ -371,9 +371,22 @@ void template_checks() {
     }
 }
 
-// host_test --tools FILE.gguf N_CTX TOOLS.json: the phone model's 12 tools, as PhoneActions offers them, and six
-// requests. Prints what the model calls and says for each; "What's the weather?" is taken one step further when
-// the model asks where the phone is. Sampling is the model file's own, as on the phone.
+// host_test --tools FILE.gguf N_CTX TOOLS.json [REQUESTS.txt]: the phone model's tools, as PhoneActions offers
+// them, and six requests. Prints what the model calls and says for each; "What's the weather?" is taken one step
+// further when the model asks where the phone is. Sampling is the model file's own, as on the phone.
+//
+// With REQUESTS.txt the requests are read from it instead, one a line, each after the tool it should lead to:
+// "media_control | Pause the music", or "none | Thanks!" for one that should lead to no call. Words after the
+// tool's name have to be in its arguments ("media_control next/skip | ...", where either word will do), after
+// "none" in the answer. A request can be asked for more than once ("3x media_control | ..."), since the model
+// does not answer the same way every time. Each goes to the model as your messages do: as it is written. Two
+// lines in the file change what stands around the requests after them, to see what that does to a small model:
+// "system: ..." gives instructions, as the app's "Instructions" does, and "stamp: ..." a line in front of each
+// request ("stamp: {}\n(14:05)" puts it after: {} is the request, \n a new line). Until 0.16 the app put the time
+// there, a line such as "[Tuesday, 22 December 2026, 14:05, America/Denver]", and LFM2.5 1.2B then called the
+// right tool for about half as many requests. What is counted is which tool was called first (or second, where the model
+// looked at the clock first and was given the time), and it is printed with the arguments, for you to read:
+// whether a small model calls a tool is the model's doing, so the count is a report and does not fail the run.
 std::string ask(const std::string & messages, const std::string & tools) {
     const std::string result = disconnect::chat(messages, tools, false, -1.0f, 0.0f, 256, nullptr);
     printf("      finish=%s cached=%ld prompt=%ld calls=%s content=%s\n", json_str(result, "finish").c_str(),
@@ -385,7 +398,117 @@ std::string ask(const std::string & messages, const std::string & tools) {
     return result;
 }
 
-int tools_eval(const char * model, int n_ctx, const char * tools_file) {
+std::string trimmed(const std::string & text) {
+    const size_t first = text.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) {
+        return "";
+    }
+    return text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1);
+}
+
+// Whether the text holds every one of the words, in any case. A word can be one of several: "14:05/2:05".
+bool holds(const std::string & text, const std::string & words) {
+    auto lower = [](std::string t) {
+        for (char & c : t) {
+            c = (char) tolower((unsigned char) c);
+        }
+        return t;
+    };
+    const std::string  all = lower(text);
+    std::istringstream each(lower(words));
+    std::string        word;
+    while (each >> word) {
+        // "14:05/2:05": either of them will do
+        bool               found = false;
+        std::istringstream either(word);
+        for (std::string one; std::getline(either, one, '/');) {
+            found = found || (!one.empty() && all.find(one) != std::string::npos);
+        }
+        if (!found) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The requests of a file, each with the tool it should lead to, and how often each of them did.
+int requests_eval(const char * requests_file, const std::string & tools) {
+    std::string        stamp;  // "stamp: ..." in the file: a line in front of each request, or around it
+    std::string        system; // "system: ..." in the file: your instructions, which go in front of the tools
+    std::istringstream lines(slurp(requests_file));
+    std::string        line;
+    int                asked = 0, right = 0;
+    std::string        missed;
+    while (std::getline(lines, line)) {
+        line = trimmed(line);
+        if (line.rfind("stamp:", 0) == 0) {
+            stamp = trimmed(line.substr(6));
+            for (size_t at; (at = stamp.find("\\n")) != std::string::npos;) {
+                stamp.replace(at, 2, "\n");
+            }
+            stamp += stamp.empty() || stamp.find("{}") != std::string::npos ? "" : "\n";
+            continue;
+        }
+        if (line.rfind("system:", 0) == 0) {
+            system = trimmed(line.substr(7));
+            continue;
+        }
+        const size_t bar = line.find('|');
+        if (line.empty() || line[0] == '#' || bar == std::string::npos) {
+            continue;
+        }
+        std::string  want = trimmed(line.substr(0, bar));
+        int          times = 1;
+        const size_t x = want.find("x ");
+        if (x != std::string::npos && x > 0 && want.find_first_not_of("0123456789") == x) {
+            times = atoi(want.c_str());
+            want = trimmed(want.substr(x + 1));
+        }
+        // words after the tool's name are ones its arguments have to hold: "media_control previous | ..."
+        std::string  needs;
+        const size_t gap = want.find(' ');
+        if (gap != std::string::npos) {
+            needs = trimmed(want.substr(gap));
+            want = want.substr(0, gap);
+        }
+        const std::string request = trimmed(line.substr(bar + 1));
+        const size_t      hole = stamp.find("{}");
+        const std::string sent = hole == std::string::npos ? stamp + request : stamp.substr(0, hole) + request + stamp.substr(hole + 2);
+        const std::string open = std::string("[") + (system.empty() ? "" : "{\"role\": \"system\", \"content\": \"" + json_escape(system) + "\"}, ") +
+                                 "{\"role\": \"user\", \"content\": \"" + json_escape(sent) + "\"}";
+        const std::string user = open + "]";
+        // the model may look at the clock before it does what was asked: it is given the time, and its next call counts
+        const std::string clock = open + ", {\"role\": \"assistant\", \"content\": \"\", \"tool_calls\": [{\"id\": \"c1\", \"type\": \"function\","
+                                         " \"function\": {\"name\": \"get_time\", \"arguments\": \"{}\"}}]},"
+                                         " {\"role\": \"tool\", \"tool_call_id\": \"c1\","
+                                         " \"content\": \"Tuesday, 22 December 2026, 14:05 (America/Denver, Mountain Standard Time)\"}]";
+        int               hit = 0;
+        std::string       said;
+        for (int i = 0; i < times; i++) {
+            std::string       result = disconnect::chat(user, tools, false, -1.0f, 0.0f, 256, nullptr);
+            const bool        looked = json_str(result, "name") == "get_time" && want != "get_time" && want != "none";
+            if (looked) {
+                result = disconnect::chat(clock, tools, false, -1.0f, 0.0f, 256, nullptr);
+            }
+            const std::string called = json_str(result, "name");
+            const std::string name = called.empty() ? "none" : called;
+            hit += name == want && holds(json_str(result, name == "none" ? "content" : "arguments"), needs) ? 1 : 0;
+            said += std::string(i ? "; " : "") + (looked ? "get_time, then " : "") + name + (name == "none" ? " \"" + json_escape(json_str(result, "content")).substr(0, 120) + "\""
+                                                                         : " " + json_str(result, "arguments"));
+        }
+        asked += times;
+        right += hit;
+        const std::string wanted = want + (needs.empty() ? "" : " " + needs);
+        printf("%s %d/%d  %-17s %s\n        -> %s\n", hit == times ? "ok  " : "MISS", hit, times, wanted.c_str(), request.c_str(), said.c_str());
+        if (hit < times) {
+            missed += "\n  " + wanted + " | " + request;
+        }
+    }
+    printf("== %d of %d requests led to the tool they should%s%s\n", right, asked, missed.empty() ? "" : "; not every time:", missed.c_str());
+    return asked;
+}
+
+int tools_eval(const char * model, int n_ctx, const char * tools_file, const char * requests_file) {
     std::string tools = slurp(tools_file);
     while (!tools.empty() && (tools.back() == '\n' || tools.back() == ' ')) {
         tools.pop_back();
@@ -398,6 +521,11 @@ int tools_eval(const char * model, int n_ctx, const char * tools_file) {
     }
     template_checks();
     printf("warm: %s\n", disconnect::warm("", tools, false).c_str());
+    if (requests_file != nullptr) {
+        check(requests_eval(requests_file, tools) > 0, "the file has requests in it");
+        disconnect::unload();
+        return g_failed == 0 ? 0 : 1;
+    }
     const char * questions[] = {"What's the weather?", "Set a 5 minute timer for pasta", "What's on my calendar tomorrow?",
                                 "How much battery do I have left?", "Write a Python script to parse nginx access logs",
                                 "What is the latest news about SpaceX?"};
@@ -644,7 +772,7 @@ int voice_checks(const char * stt_path, const char * tts_path, const char * voic
 
 int main(int argc, char ** argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s [--vocab] FILE.gguf [N_CTX]\n       %s --tools FILE.gguf N_CTX TOOLS.json\n"
+        fprintf(stderr, "usage: %s [--vocab] FILE.gguf [N_CTX]\n       %s --tools FILE.gguf N_CTX TOOLS.json [REQUESTS.txt]\n"
                         "       %s --voice STT.bin TTS.gguf VOICES.gguf [SAMPLE.wav]\n", argv[0], argv[0], argv[0]);
         return 2;
     }
@@ -653,7 +781,7 @@ int main(int argc, char ** argv) {
         return voice_checks(argv[2], argv[3], argv[4], argc >= 6 ? argv[5] : nullptr);
     }
     if (strcmp(argv[1], "--tools") == 0 && argc >= 5) {
-        return tools_eval(argv[2], atoi(argv[3]), argv[4]);
+        return tools_eval(argv[2], atoi(argv[3]), argv[4], argc >= 6 ? argv[5] : nullptr);
     }
     if (strcmp(argv[1], "--cores") == 0) {
         core_checks();

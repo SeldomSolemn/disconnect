@@ -22,7 +22,11 @@
          tool to "Allow" (see PhoneActions.java). Timers and alarms are handed to the clock app. The other three
          are asked of you by Android the first time they are needed, and each has a way without: no lookup,
          the dialer opened with the number, the messaging app opened with the message. Contacts are read on the
-         phone, at most five matches at a time, and given to the model on the phone. -->
+         phone, at most five matches at a time, and given to the model on the phone; a call or a message to a
+         name is looked up the same way, and you are shown the number before it is used.
+         Pausing the player, the media volume, the flashlight, opening an app and writing a calendar event into
+         the calendar app for you to save need no permission at all. The app cannot read your text messages:
+         it has no READ_SMS and asks for none. -->
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
     <uses-permission android:name="android.permission.READ_CONTACTS" />
     <!-- the calendar is read the same way: on the phone, the next events only (at most 15), when you allow it -->
@@ -31,6 +35,14 @@
     <uses-permission android:name="android.permission.SEND_SMS" />
     <!-- the app is also for tablets and anything else without a telephone -->
     <uses-feature android:name="android.hardware.telephony" android:required="false" />
+    <!-- for "Open apps": the model on the phone names an app and this finds it among those that have an icon in the
+         launcher. Their names are read on the phone when you ask for one to be opened; the list goes nowhere. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
     <!-- for talking to the model: the microphone is open only while its button in the message box is held, or
          from a tap until you stop talking (and after an answer was read aloud, if "hands-free" is on), and
          only while the app is on the screen. What it hears is turned into text on the phone itself
@@ -117,6 +129,22 @@
             android:name=".ReplyService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- Android's "notification access", for two tools of the model on the phone: naming what is playing, and
+             reading (and answering) the messages that wait in your notifications. It does nothing until you give
+             the access in Android's settings, which the tools sheet leads to. Before that the first tells only
+             whether something is playing, and the second is not offered to the model.
+             It keeps nothing and does not watch notifications come and go: it has Android let go of it
+             whenever nothing was asked for, and is connected for the moment a call you allowed reads the waiting
+             messages (see Notices.java). The permission below means that only Android itself can connect to it. -->
+        <service
+            android:name=".Notices"
+            android:exported="true"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
 
         <!-- keeps the app alive while a model file is downloaded, or while the model on the phone writes a
              reply with the app off the screen -->
