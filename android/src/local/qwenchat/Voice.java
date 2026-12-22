@@ -109,6 +109,7 @@ final class Voice {
         files.filesChanged = () -> {
             haveFiles = files.ready();
             unload(); // a file may have been replaced: the next use loads what is there now
+            if (haveFiles) warm();
             changed();
         };
     }
@@ -453,6 +454,7 @@ final class Voice {
         mouth.execute(() -> {
             if (!loadedMouth.isEmpty()) LocalVoice.unloadMouth();
             loadedMouth = "";
+            voices = new JSONArray();
         });
     }
 
