@@ -753,6 +753,170 @@ common_json describe(const outcome & out) {
     return j;
 }
 
+// A metadata value of any length (meta() above stops at 511 characters, and a chat template is longer).
+std::string meta_long(const llama_model * model, const char * key) {
+    const int32_t n = llama_model_meta_val_str(model, key, nullptr, 0);
+    if (n <= 0) {
+        return "";
+    }
+    std::string out((size_t) n, '\0');
+    llama_model_meta_val_str(model, key, out.data(), out.size() + 1);
+    return out;
+}
+
+// Liquid AI's fixed LFM2.5 chat template (Hugging Face LiquidAI/LFM2.5-1.2B-Instruct, commit df58c17, without
+// the {% generation %} markers), with two changes: a tool given in the OpenAI shape
+// {"type": "function", "function": {...}} is written as the {...} inside it, the shape LFM2.5 was trained on,
+// and a tool call whose arguments arrive as a JSON string is written as it is instead of raising an error.
+// It adds no system text of its own: without a system message and without tools, no system turn is written.
+constexpr const char * LFM25_FIXED_TEMPLATE = R"LFM25({{- bos_token -}}
+{%- set preserve_thinking = preserve_thinking | default(keep_past_thinking | default(false)) -%}
+
+{%- macro format_arg_value(arg_value) -%}
+    {%- if arg_value is string -%}
+        {{- "'" + (arg_value | replace("\\", "\\\\") | replace("'", "\\'") | replace("\n", "\\n") | replace("\r", "\\r")) + "'" -}}
+    {%- elif arg_value is mapping or arg_value is iterable -%}
+        {{- arg_value | tojson -}}
+    {%- else -%}
+        {{- arg_value | string -}}
+    {%- endif -%}
+{%- endmacro -%}
+
+{%- macro parse_content(content) -%}
+    {%- if content is string -%}
+        {{- content -}}
+    {%- elif content is mapping -%}
+        {{- content | tojson -}}
+    {%- elif content is iterable -%}
+        {%- set _ns = namespace(result="") -%}
+        {%- for item in content -%}
+            {%- if item is string -%}
+                {%- set _ns.result = _ns.result + item -%}
+            {%- elif item is mapping and item.get("type") == "image" -%}
+                {%- set _ns.result = _ns.result + "<image>" -%}
+            {%- elif item is mapping and item.get("type") == "text" -%}
+                {%- set _ns.result = _ns.result + ((item.get("text") or "") | string) -%}
+            {%- else -%}
+                {%- set _ns.result = _ns.result + (item | tojson) -%}
+            {%- endif -%}
+        {%- endfor -%}
+        {{- _ns.result -}}
+    {%- endif -%}
+{%- endmacro -%}
+
+{%- macro render_tool_calls(tool_calls) -%}
+    {%- set tool_calls_ns = namespace(tool_calls=[]) -%}
+    {%- for tool_call in tool_calls -%}
+        {%- set func = tool_call["function"] if "function" in tool_call else tool_call -%}
+        {%- set func_name = func["name"] -%}
+        {%- set func_args = func.get("arguments") -%}
+        {%- set args_ns = namespace(arg_strings=[]) -%}
+        {%- if func_args is mapping -%}
+            {%- for arg_name, arg_value in func_args.items() -%}
+                {%- set args_ns.arg_strings = args_ns.arg_strings + [arg_name + "=" + format_arg_value(arg_value)] -%}
+            {%- endfor -%}
+        {%- elif func_args is string and (func_args | trim) not in ["", "{}", "null"] -%}
+            {#- a JSON-encoded argument string that was not parsed for us: written as it is -#}
+            {%- set args_ns.arg_strings = args_ns.arg_strings + [func_args | trim] -%}
+        {%- endif -%}
+        {%- set tool_calls_ns.tool_calls = tool_calls_ns.tool_calls + [func_name + "(" + (args_ns.arg_strings | join(", ")) + ")"] -%}
+    {%- endfor -%}
+    {{- "<|tool_call_start|>[" + (tool_calls_ns.tool_calls | join(", ")) + "]<|tool_call_end|>" -}}
+{%- endmacro -%}
+
+{%- set ns = namespace(system_prompt="", last_assistant_index=-1) -%}
+{%- if messages and messages[0]["role"] == "system" -%}
+    {%- if messages[0].get("content") -%}
+        {%- set ns.system_prompt = parse_content(messages[0]["content"]) -%}
+    {%- endif -%}
+    {%- set messages = messages[1:] -%}
+{%- endif -%}
+{%- if tools -%}
+    {%- set ns.system_prompt = ns.system_prompt + ("\n" if ns.system_prompt else "") + "List of tools: [" -%}
+    {%- for tool in tools -%}
+        {%- if tool is mapping and "function" in tool and tool["function"] is mapping and "name" not in tool -%}
+            {%- set tool = tool["function"] -%}
+        {%- endif -%}
+        {%- if tool is not string -%}
+            {%- set tool = tool | tojson -%}
+        {%- endif -%}
+        {%- set ns.system_prompt = ns.system_prompt + tool -%}
+        {%- if not loop.last -%}
+            {%- set ns.system_prompt = ns.system_prompt + ", " -%}
+        {%- endif -%}
+    {%- endfor -%}
+    {%- set ns.system_prompt = ns.system_prompt + "]" -%}
+{%- endif -%}
+{%- if ns.system_prompt -%}
+    {{- "<|im_start|>system\n" + ns.system_prompt + "<|im_end|>\n" -}}
+{%- endif -%}
+{%- for message in messages -%}
+    {%- if message["role"] == "assistant" -%}
+        {%- set ns.last_assistant_index = loop.index0 -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- for message in messages -%}
+    {{- "<|im_start|>" + message.role + "\n" -}}
+    {%- if message.role == "assistant" -%}
+        
+        {%- set keep_thinking = preserve_thinking or loop.index0 == ns.last_assistant_index -%}
+        {%- set thinking = message.thinking or message.reasoning or message.reasoning_content -%}
+        {%- set thinking = thinking if thinking is string else "" -%}
+        {%- if thinking and keep_thinking -%}
+            {{- "<think>" + thinking + "</think>" -}}
+        {%- endif -%}
+        {%- set _cfm_tag = "CONTINUE_FINAL_MESSAGE_TAG " -%}
+        {%- set _has_cfm = false -%}
+        {%- set content = "" -%}
+        {%- if message.get("content") -%}
+            {%- set content = parse_content(message.content) -%}
+        {%- endif -%}
+        {%- if not keep_thinking and "</think>" in content -%}
+            {%- set content = content.split("</think>")[-1] | trim -%}
+        {%- endif -%}
+        {%- if content.endswith(_cfm_tag) -%}
+            {%- set _has_cfm = true -%}
+            {%- set _trunc_len = (content | length) - (_cfm_tag | length) -%}
+            {%- set content = content[:_trunc_len] -%}
+        {%- endif -%}
+        {{- content -}}
+        {%- if message.tool_calls -%}
+            {{- render_tool_calls(message.tool_calls) -}}
+        {%- endif -%}
+        {%- if _has_cfm -%}
+            {{- _cfm_tag -}}
+        {%- endif -%}
+        {{- "<|im_end|>\n" -}}
+        
+    {%- else %}
+        {%- if message.get("content") -%}
+            {{- parse_content(message["content"]) -}}
+        {%- endif -%}
+        {{- "<|im_end|>\n" -}}
+    {%- endif %}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- "<|im_start|>assistant\n" -}}
+{%- endif -%}
+)LFM25";
+
+// The chat template to use in place of the one stored in the model file, or "" to use the stored one as it is.
+// Only the old LFM2.5 template that the LFM2.5 1.2B GGUF files carry is replaced: it writes "List of tools: "
+// without LFM2's <|tool_list_start|> markers (the marker strings are tokens of the vocabulary, not text of
+// the template), and it never reads assistant tool_calls, so the model's own earlier
+// calls are missing from the conversation it reads back. A template that already writes tool_calls (LFM2.5
+// 8B-A1B, VL, a fixed 1.2B file), LFM2, LFM3, Qwen, Ling and every other template are left untouched.
+std::string lfm25_template_fix(const std::string & tmpl) {
+    const auto has = [&](const char * part) { return tmpl.find(part) != std::string::npos; };
+    const bool lfm25 = has("List of tools: ") && !has("<|tool_list_start|>") &&
+                       !has("<additional_tools>");
+    const bool drops_calls = !has("tool_calls");
+    if (lfm25 && drops_calls) {
+        return LFM25_FIXED_TEMPLATE;
+    }
+    return "";
+}
+
 std::string failed(const std::string & why) {
     common_json j = common_json::object();
     j["finish"] = "error";
@@ -981,7 +1145,7 @@ std::string load(const std::string & path, int n_ctx, int n_threads) {
 
     facts now;
     try {
-        g_tmpls          = common_chat_templates_init(g_model, "");
+        g_tmpls          = common_chat_templates_init(g_model, lfm25_template_fix(meta_long(g_model, "tokenizer.chat_template")));
         now.has_template = common_chat_templates_was_explicit(g_tmpls.get());
         now.thinking     = common_chat_templates_support_enable_thinking(g_tmpls.get());
     } catch (const std::exception & e) {
@@ -1375,7 +1539,9 @@ std::string load_vocab(const std::string & path, const std::string & chat_templa
         return "The model file could not be loaded.";
     }
     try {
-        g_tmpls = common_chat_templates_init(g_model, chat_template);
+        // a template given by the caller is used as it is; the file's own gets the LFM2.5 fix as in load()
+        g_tmpls = common_chat_templates_init(
+            g_model, chat_template.empty() ? lfm25_template_fix(meta_long(g_model, "tokenizer.chat_template")) : chat_template);
     } catch (const std::exception & e) {
         const std::string what = e.what();
         unload_locked();

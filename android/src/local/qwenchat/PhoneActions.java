@@ -147,14 +147,13 @@ final class PhoneActions {
             case "location":
                 return function("get_location", "Get the phone's coordinates and time zone.", new String[0]);
             case "web":
-                return function("web_search", "Search the web; not for weather.",
+                return function("web_search", "Search the web for current news, facts, or general information.",
                         new String[]{"query"},
                         "query", string("Search words"));
             case "desktop":
                 // when to call it is said in things a small model can tell: the kind of task, not how able it is itself
-                return function("ask_desktop", "Hand off to the much smarter desktop model. Always call this instead of answering yourself "
-                                + "whenever the user asks for code or scripts, technical comparisons, system design, math proofs, "
-                                + "research, or detailed multi-step explanations. Do not use for quick chat or phone tools. It sees only your prompt.",
+                return function("ask_desktop", "Hand off to the much smarter desktop model for code, scripts, technical comparisons, system design, "
+                                + "math proofs, research, or detailed multi-step explanations. It sees only your prompt.",
                         new String[]{"prompt"},
                         "prompt", string("Full question with context"));
             case "timer":
@@ -192,8 +191,7 @@ final class PhoneActions {
                         "message", string("Message text"),
                         "name", string("Optional contact name"));
             case "weather":
-                return function("get_weather", "Get current weather and forecast; use this instead of web_search for weather. "
-                                + "For local weather with no city named, omit the location or call get_location first: the time zone is not a city.",
+                return function("get_weather", "Get current weather and forecast for a city, coordinates, or the phone's current location (omit location for here).",
                         new String[0],
                         "location", string("City, or coordinates like 30.43, -87.22; omit for here"));
             case "calendar":

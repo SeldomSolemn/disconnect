@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -275,14 +276,135 @@ void pool_checks() {
     printf("      not Linux: the pool of threads is not tried\n");
 #endif
 }
+
+std::string slurp(const char * path) {
+    std::ifstream file(path);
+    return std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+}
+
+// The value of a string field in JSON text, unescaped, or "" when it is not there.
+std::string json_str(const std::string & text, const char * key) {
+    const std::string pat = std::string("\"") + key + "\":\"";
+    size_t            pos = text.find(pat);
+    if (pos == std::string::npos) {
+        return "";
+    }
+    std::string out;
+    for (pos += pat.size(); pos < text.size() && text[pos] != '"'; pos++) {
+        if (text[pos] == '\\' && pos + 1 < text.size()) {
+            const char c = text[++pos];
+            out += c == 'n' ? '\n' : c == 't' ? '\t' : c == 'r' ? '\r' : c;
+            if (c == 'u') {
+                out += "\\u" + text.substr(pos + 1, 4);
+                pos += 4;
+            }
+        } else {
+            out += text[pos];
+        }
+    }
+    return out;
+}
+
+// A string as JSON writes it, without the quotes.
+std::string json_escape(const std::string & text) {
+    std::string out;
+    for (const char c : text) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:   out += c;
+        }
+    }
+    return out;
+}
+
+// What the model is shown for a conversation with a tool, once the model (or its tokenizer) is loaded: the old
+// LFM2.5 template is replaced by the fixed one, and every other template is used as the file stores it.
+void template_checks() {
+    const std::string plain = json_str(disconnect::apply_template("[{\"role\": \"user\", \"content\": \"Hi\"}]", "", false), "prompt");
+    const std::string tools = json_str(disconnect::apply_template(MESSAGES, TOOLS, false), "prompt");
+    const std::string steps = json_str(disconnect::apply_template(STEPS, TOOLS, false), "prompt");
+    printf("--- rendered with a tool:\n%s\n--- rendered after a call:\n%s\n", tools.c_str(), steps.c_str());
+    if (has(tools, "List of tools: ") && !has(tools, "<|tool_list_start|>")) {
+        check(has(tools, "List of tools: [{\"name\": \"get_time\"") && !has(tools, "\"type\": \"function\""),
+              "LFM2.5: the tools are written flat, as LFM2.5 was trained on them");
+        check(has(steps, "<|tool_call_start|>[get_time()]<|tool_call_end|>"), "LFM2.5: a call it made is in the conversation it reads back");
+        check(!has(plain, "<|im_start|>system"), "LFM2.5: no system turn is added when there is no system message and no tools");
+        const std::string reply =
+            disconnect::read_reply(STEPS, TOOLS, false, "<|tool_call_start|>[get_time()]<|tool_call_end|>");
+        check(has(reply, "\"name\":\"get_time\""), "LFM2.5: a call in its reply is read");
+    } else {
+        check(has(tools, "get_time"), "the tool is described to the model in its own template");
+        if (has(tools, "<tools>")) {
+            check(has(steps, "<function=get_time>") && has(steps, "Sunday 12:00"), "Qwen: a call and its result go back to the model as before");
+        }
+    }
+}
+
+// host_test --tools FILE.gguf N_CTX TOOLS.json: the phone model's 12 tools, as PhoneActions offers them, and six
+// requests. Prints what the model calls and says for each; "What's the weather?" is taken one step further when
+// the model asks where the phone is. Sampling is the model file's own, as on the phone.
+std::string ask(const std::string & messages, const std::string & tools) {
+    const std::string result = disconnect::chat(messages, tools, false, -1.0f, 0.0f, 256, nullptr);
+    printf("      finish=%s cached=%ld prompt=%ld calls=%s content=%s\n", json_str(result, "finish").c_str(),
+           json_int(result, "cached_tokens"), json_int(result, "prompt_tokens"), json_str(result, "name").c_str(),
+           json_escape(json_str(result, "content")).c_str());
+    if (has(result, "\"tool_calls\"")) {
+        printf("      result: %s\n", result.c_str());
+    }
+    return result;
+}
+
+int tools_eval(const char * model, int n_ctx, const char * tools_file) {
+    std::string tools = slurp(tools_file);
+    while (!tools.empty() && (tools.back() == '\n' || tools.back() == ' ')) {
+        tools.pop_back();
+    }
+    const std::string error = disconnect::load(model, n_ctx, 0);
+    check(error.empty() && disconnect::is_loaded(), "the model loads");
+    if (!error.empty()) {
+        printf("      %s\n", error.c_str());
+        return 1;
+    }
+    template_checks();
+    printf("warm: %s\n", disconnect::warm("", tools, false).c_str());
+    const char * questions[] = {"What's the weather?", "Set a 5 minute timer for pasta", "What's on my calendar tomorrow?",
+                                "How much battery do I have left?", "Write a Python script to parse nginx access logs",
+                                "What is the latest news about SpaceX?"};
+    for (const char * q : questions) {
+        printf("== %s\n", q);
+        const std::string user = std::string("[{\"role\": \"user\", \"content\": \"") + json_escape(q) + "\"}]";
+        const std::string first = ask(user, tools);
+        if (strcmp(q, "What's the weather?") == 0 && json_str(first, "name") == "get_location") {
+            const std::string args = json_str(first, "arguments");
+            const std::string next = std::string("[{\"role\": \"user\", \"content\": \"What's the weather?\"},"
+                                                 " {\"role\": \"assistant\", \"content\": \"\", \"tool_calls\": [{\"id\": \"c1\","
+                                                 " \"type\": \"function\", \"function\": {\"name\": \"get_location\", \"arguments\": \"") +
+                                     json_escape(args.empty() ? "{}" : args) + "\"}}]},"
+                                                 " {\"role\": \"tool\", \"tool_call_id\": \"c1\", \"content\": \"in or near Ferry Pass, FL,"
+                                                 " at latitude 30.51, longitude -87.21\"}]";
+            printf("   turn 2, after get_location:\n      shown: %s\n",
+                   json_escape(json_str(disconnect::apply_template(next, tools, false), "prompt")).c_str());
+            ask(next, tools);
+        }
+    }
+    disconnect::unload();
+    return g_failed == 0 ? 0 : 1;
+}
 } // namespace
 
 int main(int argc, char ** argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s [--vocab] FILE.gguf [N_CTX]\n", argv[0]);
+        fprintf(stderr, "usage: %s [--vocab] FILE.gguf [N_CTX]\n       %s --tools FILE.gguf N_CTX TOOLS.json\n", argv[0], argv[0]);
         return 2;
     }
     disconnect::init("");
+    if (strcmp(argv[1], "--tools") == 0 && argc >= 5) {
+        return tools_eval(argv[2], atoi(argv[3]), argv[4]);
+    }
     if (strcmp(argv[1], "--cores") == 0) {
         core_checks();
         pool_checks();
@@ -330,6 +452,7 @@ int main(int argc, char ** argv) {
     }
     printf("%s\n", disconnect::stats().c_str());
     printf("%s\n", disconnect::apply_template(MESSAGES, TOOLS, true).c_str());
+    template_checks();
 
     std::string streamed;
     std::string result = disconnect::generate("Once upon a time", 0.0f, 1.0f, 24, [&](const std::string & piece) { streamed += piece; });
