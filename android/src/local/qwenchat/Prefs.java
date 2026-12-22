@@ -121,6 +121,33 @@ final class Prefs {
         sp.edit().putBoolean("bubble.right", right).putFloat("bubble.down", down).apply();
     }
 
+    /** The microphone in the message box: talk to the model, and hear its answer (Voice). */
+    boolean voiceButton() {
+        return sp.getBoolean("voice.button", true);
+    }
+
+    void setVoiceButton(boolean on) {
+        sp.edit().putBoolean("voice.button", on).apply();
+    }
+
+    /** After an answer has been read aloud the microphone opens again by itself. */
+    boolean handsFree() {
+        return sp.getBoolean("voice.handsfree", false);
+    }
+
+    void setHandsFree(boolean on) {
+        sp.edit().putBoolean("voice.handsfree", on).apply();
+    }
+
+    /** The voice that reads; one that the voices file does not have is replaced by the file's first. */
+    String voiceName() {
+        return sp.getString("voice.name", "Tilly");
+    }
+
+    void setVoiceName(String name) {
+        sp.edit().putString("voice.name", name).apply();
+    }
+
     boolean notifyAsked() {
         return sp.getBoolean("notify.asked", false);
     }

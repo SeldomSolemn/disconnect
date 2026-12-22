@@ -49,7 +49,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /** The chat screen: conversation, composer, the list of chats in a side drawer. */
-public final class MainActivity extends Activity implements MessageView.Host {
+public final class MainActivity extends Activity implements MessageView.Host, Voice.Listener {
 
     /** A reply that the server is writing right now. */
     static final class Live {
@@ -60,6 +60,8 @@ public final class MainActivity extends Activity implements MessageView.Host {
         long since, thinkStart, thinkEnd;
         boolean thinkTimed = true;
         boolean onPhone; // written by the model on the phone
+        /** The reply has said that its answer stays as it is from here on ({"t": "final"}): it can be read aloud. */
+        boolean settled;
         MessageView view;
         AtomicBoolean cancel;
         /** Tool calls finished so far in this reply, and the one being made right now (or null). */
@@ -272,7 +274,19 @@ public final class MainActivity extends Activity implements MessageView.Host {
     private LinearLayout queueBox;
     private ImageView queueButton;
     private List<Attach> files; // text files waiting to go with the next message
-    private static final int REQ_ATTACH = 7, REQ_NOTIFY = 8, REQ_IMPORT = 9;
+    private static final int REQ_ATTACH = 7, REQ_NOTIFY = 8, REQ_IMPORT = 9, REQ_MIC = 10;
+    Runnable voiceSheet; // repaints the voice sheet while it is open
+    /**
+     * Reading aloud. A message that was spoken is answered aloud. From when one is sent, {@code speakChat} is its
+     * chat, {@code speakText} what was said and {@code speakAfter} the newest message there was at that moment: a
+     * reply that begins after it and answers a spoken message is the one to read, {@code speakId}. A reply that was
+     * being written when you spoke is not: your message takes its place. Typing a message ends all of it.
+     */
+    private long speakId = -1, speakAfter = -1;
+    private String speakChat, speakText;
+    private ImageView micButton;
+    private TextView voiceLine;
+    private int micLook = -1;
     private JSONArray chats = new JSONArray();
     private JSONArray serverChats = new JSONArray(); // the server's part of the list; the chats kept on the phone join it
     /** No session with the server (never set up, or signed out) while a model on the phone keeps the app usable. */
@@ -359,6 +373,8 @@ public final class MainActivity extends Activity implements MessageView.Host {
         app.phone.models.changed = () -> {
             if (phoneSection != null && alive()) phoneSection.run();
         };
+        app.voice.attach(this);
+        app.voice.files.store.changed = this::voiceChanged;
         PhoneService.seen(this);
         renderStatus();
         resync();
@@ -366,6 +382,7 @@ public final class MainActivity extends Activity implements MessageView.Host {
         if (!needSignIn) {
             loadPrompts();
             app.phone.models.refresh(null);
+            if (app.voice.possible()) app.voice.files.store.refresh(null); // the server may have voice files of its own
         }
         pollStatus();
         ui.removeCallbacks(ticker);
@@ -381,6 +398,8 @@ public final class MainActivity extends Activity implements MessageView.Host {
         app.phone.screen(false); // a reply the phone finishes from here on, or a question it has, gets a notification
         app.phone.changed = null;
         app.phone.models.changed = null;
+        app.voice.detach(this); // off the screen nothing is heard and nothing is read aloud
+        app.voice.files.store.changed = null;
         saveDraft();
         if (live != null && live.asking == null && chatId != null && !isFinishing() && !app.phone.writing(chatId)) {
             // keep watching from a small service, so a notification can say when the reply is done
@@ -603,6 +622,11 @@ public final class MainActivity extends Activity implements MessageView.Host {
         fileBox = Ui.column(this);
         fileBox.setVisibility(View.GONE);
         composer.addView(fileBox, Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), 0, 0, 0, dp(6)));
+        voiceLine = Ui.text(this, "", 13, R.color.muted);
+        voiceLine.setPadding(dp(12), dp(4), dp(12), dp(4));
+        voiceLine.setVisibility(View.GONE);
+        voiceLine.setOnClickListener(v -> app.voice.hush()); // a tap on "Reading the answer aloud" stops it
+        composer.addView(voiceLine, Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), 0, 0, 0, dp(4)));
         LinearLayout inputRow = Ui.row(this);
         inputRow.setGravity(Gravity.BOTTOM);
         inputRow.setBackground(Ui.round(this, Ui.color(this, R.color.surface), 24, Ui.color(this, R.color.border)));
@@ -695,6 +719,31 @@ public final class MainActivity extends Activity implements MessageView.Host {
             return true;
         });
         inputRow.addView(queueButton, Ui.margins(Ui.lp(dp(40), dp(40)), 0, 0, dp(6), dp(2)));
+        // the microphone: held while you talk, or tapped; while an answer is read aloud a tap stops the reading
+        micButton = new ImageView(this);
+        micButton.setPadding(dp(9), dp(9), dp(9), dp(9));
+        micButton.setVisibility(View.GONE);
+        micButton.setOnTouchListener((v, event) -> {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    app.voice.press();
+                    break;
+                case MotionEvent.ACTION_UP:
+                    app.voice.release();
+                    break;
+                case MotionEvent.ACTION_CANCEL:
+                    app.voice.abort();
+                    break;
+                default:
+                    break;
+            }
+            return true;
+        });
+        micButton.setOnClickListener(v -> { // a screen reader's tap: the same as a short touch
+            app.voice.press();
+            app.voice.release();
+        });
+        inputRow.addView(micButton, Ui.margins(Ui.lp(dp(40), dp(40)), 0, 0, dp(2), dp(2)));
         sendButton = new ImageView(this);
         sendButton.setPadding(dp(9), dp(9), dp(9), dp(9));
         sendButton.setColorFilter(Ui.color(this, R.color.on_accent));
@@ -863,6 +912,7 @@ public final class MainActivity extends Activity implements MessageView.Host {
             sending = false;
             if (live != null && !live.onPhone) {
                 stopFollowing();
+                app.voice.hush(); // nothing more of this reply will come
                 live = null;
             }
             renderAll();
@@ -1077,6 +1127,7 @@ public final class MainActivity extends Activity implements MessageView.Host {
         chat = null;
         live = null;
         editing = -1;
+        forgetVoice();
         pendingTools = null; // a new chat starts from the default again, never from the last chat's choice
         pendingSkill = null;
         queue = new JSONArray();
@@ -1181,10 +1232,49 @@ public final class MainActivity extends Activity implements MessageView.Host {
                     l.thinkTimed = false;
                 }
             }
+            l.settled = now.optBoolean("final");
             live = l;
+            if (chatId != null && chatId.equals(speakChat) && l.messageId > speakAfter && answersSpoken(l.messageId)) speakId = l.messageId;
+        }
+        if (speakChat != null && !speakChat.equals(chatId)) forgetVoice(); // another chat is open: its replies were not asked aloud
+        app.voice.hold(live != null && live.asking != null);
+        if (live != null && live.settled) {
+            speak(live, false);
+        } else if (live == null && speakId >= 0) {
+            // The reply ended while nobody followed it. One that ended well is read from the stored text. One
+            // that failed is read to its end if it was being read; one that was stopped or cut short is not read on.
+            for (Msg m : messages) {
+                if (m.id != speakId) continue;
+                if ("done".equals(m.status) && !m.stats.optBoolean("steered")) app.voice.say(speakId, m.content, true);
+                else app.voice.close(speakId, "error".equals(m.status) ? m.content : null);
+            }
         }
         renderAll();
         if (live != null) follow();
+    }
+
+    /**
+     * Whether the reply {@code id} answers a message that was spoken: the server says so with the message, and a
+     * server from before it knew of spoken messages gives back the words that were said.
+     */
+    private boolean answersSpoken(long id) {
+        Msg before = null;
+        for (Msg m : messages) {
+            if (m.id == id) return before != null && before.isUser() && (before.voice || before.content.trim().equals(speakText));
+            before = m;
+        }
+        return false;
+    }
+
+    /** Hands the answer of a reply to the voice, if it is the reply to read aloud. Only called with text that stays. */
+    private void speak(Live l, boolean done) {
+        if (speakId >= 0 && l.messageId == speakId) app.voice.say(speakId, l.content.toString(), done);
+    }
+
+    private void forgetVoice() {
+        speakId = speakAfter = -1;
+        speakChat = speakText = null;
+        app.voice.forget();
     }
 
     private void follow() {
@@ -1204,6 +1294,7 @@ public final class MainActivity extends Activity implements MessageView.Host {
             case "c":
                 l.content.append(event.optString("d"));
                 if (l.reasoning.length() > 0 && l.thinkEnd == 0) l.thinkEnd = now;
+                if (l.settled) speak(l, false);
                 paintLive();
                 queueRender();
                 return false;
@@ -1211,8 +1302,15 @@ public final class MainActivity extends Activity implements MessageView.Host {
                 // a line the model wrote before a tool call was a step, not the answer: the answer as it now stands
                 l.content.setLength(0);
                 l.content.append(event.optString("d"));
+                if (l.settled) speak(l, false);
                 paintLive();
                 queueRender();
+                return false;
+            case "final":
+                // no tool call can follow: what the answer holds now stays, and all that is added is the answer.
+                // Until here nothing was read aloud, since a line written before a call is taken back.
+                l.settled = true;
+                speak(l, false);
                 return false;
             case "r": {
                 String delta = event.optString("d");
@@ -1245,6 +1343,7 @@ public final class MainActivity extends Activity implements MessageView.Host {
                 l.asking = asking ? event : null;
                 l.askIndex = asking ? event.optInt("i", -1) : -1;
                 if (asking) scroll.follow(false); // bring the question into view
+                app.voice.hold(asking); // reading aloud waits while a question is on the screen
                 if (!running && !asking && !need) l.searches = withCall(l, event);
                 else if (Api.str(event, "detail") != null) l.details.put(event.optInt("i", -1), event.optString("detail"));
                 if (need) supply(l, event);
@@ -1268,6 +1367,16 @@ public final class MainActivity extends Activity implements MessageView.Host {
                     JSONObject stats = event.optJSONObject("stats");
                     if (stats != null) m.stats = stats;
                 }
+                app.voice.hold(false);
+                // An answer that stays is read to its end, unless you stopped it. One that never said "final" is
+                // read only when it ended well and whole: that is a server from before "final", whose answer is read
+                // once it is there. A reply that another message cut short ends "done" as well, with text that may
+                // be a line written before a tool call: it is not read.
+                String ended = event.optString("status", "done");
+                JSONObject how = event.optJSONObject("stats");
+                boolean cut = how != null && how.optBoolean("steered");
+                if (l.settled ? !"stopped".equals(ended) : "done".equals(ended) && !cut) speak(l, true);
+                else if (l.messageId == speakId) app.voice.hush();
                 live = null;
                 renderAll();
                 refreshChats();
@@ -1279,6 +1388,7 @@ public final class MainActivity extends Activity implements MessageView.Host {
                     Ui.toast(this, (why == null ? "The server could not be reached" : "The server did not take the reply (" + why + ")")
                             + ", so this conversation goes on as a chat on this phone.");
                     app.phone.movedTo(chatId); // said here: opening the server's chat later shows the server's chat
+                    if (speakChat != null) speakChat = kept; // the answer goes on being read: it is the same conversation
                     openChat(kept);
                     return true;
                 }
@@ -1463,6 +1573,59 @@ public final class MainActivity extends Activity implements MessageView.Host {
                 : toPhone() ? "Message to the model on this phone" : "Message, or / for commands");
         attachButton.setVisibility(editing >= 0 ? View.GONE : View.VISIBLE);
         fileBox.setVisibility(editing >= 0 || files.isEmpty() && pendingSkill == null ? View.GONE : View.VISIBLE);
+        renderVoice();
+    }
+
+    /** The microphone and the line above the message box that says what the voice is doing. */
+    private void renderVoice() {
+        Voice voice = app.voice;
+        boolean shown = prefs.voiceButton() && editing < 0 && voice.possible();
+        micButton.setVisibility(shown ? View.VISIBLE : View.GONE);
+        int state = voice.state();
+        boolean listening = state == Voice.LISTENING, reading = state == Voice.IDLE && voice.speaking();
+        int look = listening ? 1 : state == Voice.WRITING ? 2 : reading ? 3 : 0;
+        if (look != micLook) {
+            micLook = look;
+            micButton.setImageResource(reading ? R.drawable.ic_stop : R.drawable.ic_mic);
+            micButton.setColorFilter(Ui.color(this, listening ? R.color.on_accent : reading ? R.color.accent : R.color.muted));
+            micButton.setBackground(listening ? Ui.round(this, Ui.color(this, R.color.accent), 20) : Ui.ripple(this, null, 20));
+            micButton.setAlpha(state == Voice.WRITING ? 0.45f : 1f);
+            micButton.setContentDescription(listening ? "Listening. Let go, or tap, to send" : state == Voice.WRITING ? "Writing down what you said. Tap to cancel"
+                    : reading ? "Stop reading aloud" : "Hold to talk, or tap and talk");
+        }
+        String line = shown ? voice.line() : null;
+        voiceLine.setVisibility(line == null ? View.GONE : View.VISIBLE);
+        if (line != null && !line.contentEquals(voiceLine.getText())) voiceLine.setText(line);
+    }
+
+    @Override
+    public void voiceChanged() {
+        if (!ready || !alive()) return;
+        renderVoice();
+        if (voiceSheet != null) voiceSheet.run();
+    }
+
+    /** What you said, as text: sent at once, and its answer is read aloud. */
+    @Override
+    public boolean heard(String text) {
+        if (!ready || !alive()) return false;
+        // talking over a reply that is being written means "this instead": that reply ends where it is
+        if (editing < 0 && !sending && sendMessage(text, live != null ? "steer" : "queue", true)) return true;
+        keepWords(text); // not a moment at which it can be sent: the words are not lost
+        return false;
+    }
+
+    private void keepWords(String text) {
+        int at = Math.max(0, Math.min(input.length(), input.getSelectionStart()));
+        String before = input.getText().toString().substring(0, at);
+        input.getText().insert(at, (before.isEmpty() || before.endsWith(" ") || before.endsWith("\n") ? "" : " ") + text);
+    }
+
+    @Override
+    public void voiceNeeds(String what) {
+        if (!ready || !alive()) return;
+        if ("permission".equals(what)) requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
+        else VoiceSheet.show(this);
     }
 
     /** The lines under which commands and saved prompts are offered while a "/" line is being typed. */
@@ -1635,16 +1798,21 @@ public final class MainActivity extends Activity implements MessageView.Host {
      * ends where it is and this one is answered now).
      */
     void sendText(String text, String when) {
+        sendMessage(text, when, false);
+    }
+
+    /** {@code spoken}: said into the microphone. Returns whether the message is on its way. */
+    private boolean sendMessage(String text, String when, boolean spoken) {
         boolean withFiles = editing < 0 && (!files.isEmpty() || pendingSkill != null);
-        if (text.trim().isEmpty() && !withFiles || sending || live != null && editing >= 0) return;
+        if (text.trim().isEmpty() && !withFiles || sending || live != null && editing >= 0) return false;
         if (live != null && (live.onPhone || toPhone())) {
             Ui.toast(this, live.onPhone ? "The phone's model is still writing. Stop it, or wait until it is done."
                     : "Wait until the reply is done, or stop it: the phone's model answers one message at a time.");
-            return;
+            return false;
         }
         if (!toPhone() && needSignIn) {
             Ui.toast(this, "Sign in to the server first (the model sheet has it), or let the model on this phone answer.");
-            return;
+            return false;
         }
         if (toPhone() && chatId != null && chat == null && !LocalStore.isLocal(chatId)) {
             // a chat of the server's that could not be loaded (no connection since the app was started): nothing
@@ -1655,23 +1823,25 @@ public final class MainActivity extends Activity implements MessageView.Host {
         if (toPhone() && app.phone.models.active() == null) {
             Ui.toast(this, app.phone.available() ? "No model is on this phone yet." : LocalLlama.problem());
             if (app.phone.available()) Sheets.model(this);
-            return;
+            return false;
         }
         if (toPhone() && pendingSkill != null) {
             Ui.toast(this, "Skills are read by the model on the server. Take the skill off, or send this to the desktop model.");
-            return;
+            return false;
         }
         if (!toPhone() && LocalStore.isLocal(chatId) && editing >= 0) {
             Ui.toast(this, "This chat is kept on the phone. Edit it with the phone's model, or send a new message to move it to the server.");
-            return;
+            return false;
         }
         sending = true;
         renderComposer();
         askAboutNotifications();
-        ensureChat(() -> post(text, when), () -> {
+        ensureChat(() -> post(text, when, spoken), () -> {
             sending = false;
             renderComposer();
+            if (spoken) keepWords(text);
         });
+        return true;
     }
 
     /** Runs {@code then} once the open chat exists on the server; a new chat is created first. */
@@ -1735,7 +1905,7 @@ public final class MainActivity extends Activity implements MessageView.Host {
         });
     }
 
-    private void post(String text, String when) {
+    private void post(String text, String when, boolean spoken) {
         JSONObject body = Api.json("content", text);
         if (editing >= 0) body = Api.json("content", text, "replace_from", editing);
         else if (!files.isEmpty()) body = Api.json("content", text, "attachments", Attach.json(files));
@@ -1743,6 +1913,8 @@ public final class MainActivity extends Activity implements MessageView.Host {
             if (editing < 0) {
                 body.put("when", when); // only matters when a reply is being written
                 if (pendingSkill != null) body.put("skill", pendingSkill);
+                // the model is told that it is being listened to, and answers in a few plain sentences
+                if (spoken) body.put("voice", true);
             }
         } catch (JSONException ignored) {
             // texts are always accepted
@@ -1775,17 +1947,19 @@ public final class MainActivity extends Activity implements MessageView.Host {
                     }
                     applyView(view);
                     refreshChats();
-                    post(draft, when);
+                    post(draft, when, spoken);
                 }, failure -> {
                     sending = false;
                     renderAll();
                     refreshChats();
+                    if (spoken) keepWords(draft);
                     fail(failure);
                 });
             }, failure -> {
                 sending = false;
                 if (!alive()) return;
                 renderComposer();
+                if (spoken) keepWords(draft);
                 Ui.toast(this, failure.status == 0 ? "The server cannot be reached, so the desktop model cannot go on with this chat. The phone's model can."
                         : failure.getMessage());
             });
@@ -1799,9 +1973,20 @@ public final class MainActivity extends Activity implements MessageView.Host {
             if (editing < 0) files.clear();
             editing = -1;
             pendingSkill = null;
-            input.setText("");
-            prefs.setDraft(id, null);
-            prefs.setDraft(null, null);
+            if (!spoken) { // what was being typed while you talked stays in the message box
+                input.setText("");
+                prefs.setDraft(id, null);
+                prefs.setDraft(null, null);
+            }
+            // A new turn: what was still being read of the last answer is over, and a reply that is being written
+            // now is not read either, since this message takes its place or follows it. A message that was
+            // spoken is answered aloud, by the reply that begins after everything that is here now; one that
+            // was typed is not.
+            app.voice.hush();
+            speakId = speakAfter = -1;
+            speakChat = spoken ? id : null;
+            speakText = spoken ? text.trim() : null;
+            if (spoken) for (Msg m : messages) speakAfter = Math.max(speakAfter, m.id);
             renderFiles();
             JSONObject now = view.optJSONObject("live");
             if (live != null && now != null && now.optLong("message_id") == live.messageId) {
@@ -1817,6 +2002,7 @@ public final class MainActivity extends Activity implements MessageView.Host {
         }, failure -> {
             sending = false;
             renderComposer();
+            if (spoken) keepWords(text);
             fail(failure);
         });
     }
@@ -1909,6 +2095,7 @@ public final class MainActivity extends Activity implements MessageView.Host {
     }
 
     void stopReply() {
+        app.voice.hush();
         if (chatId != null) call("POST", "/api/chats/" + chatId + "/stop", null, result -> {}, null);
     }
 
@@ -1932,6 +2119,10 @@ public final class MainActivity extends Activity implements MessageView.Host {
         call(onPhone, "POST", "/api/chats/" + chatId + "/send", again, view -> {
             sending = false;
             if (token != epoch) return;
+            // asked for by hand: the reply that is written again is not read aloud
+            app.voice.hush();
+            speakId = speakAfter = -1;
+            speakChat = speakText = null;
             scroll.follow(false);
             applyView(view);
         }, failure -> {
@@ -2222,6 +2413,12 @@ public final class MainActivity extends Activity implements MessageView.Host {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_MIC) {
+            boolean given = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            Ui.toast(this, given ? "The microphone can be used now. Hold it and talk."
+                    : "Without Android's microphone permission nothing can be heard. It is in Android's settings for this app.");
+            return;
+        }
         if (!Where.permissionAnswered(requestCode)) PhoneActions.permissionAnswered(requestCode);
     }
 

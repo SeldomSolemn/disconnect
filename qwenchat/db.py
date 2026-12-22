@@ -37,7 +37,8 @@ CREATE TABLE IF NOT EXISTS messages (
     stats     TEXT,
     created   REAL NOT NULL,
     attachments TEXT,
-    searches  TEXT
+    searches  TEXT,
+    voice     INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS messages_chat ON messages(chat_id, id);
 CREATE TABLE IF NOT EXISTS queue (
@@ -47,7 +48,8 @@ CREATE TABLE IF NOT EXISTS queue (
     attachments TEXT,
     search      TEXT,
     steer       INTEGER NOT NULL DEFAULT 0,
-    created     REAL NOT NULL
+    created     REAL NOT NULL,
+    voice       INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
@@ -86,6 +88,12 @@ class Store:
                 self.db.execute("ALTER TABLE messages ADD COLUMN attachments TEXT")
             if "searches" not in have:
                 self.db.execute("ALTER TABLE messages ADD COLUMN searches TEXT")
+            # spoken messages (voice mode) came later still
+            if "voice" not in have:
+                self.db.execute("ALTER TABLE messages ADD COLUMN voice INTEGER NOT NULL DEFAULT 0")
+            have = [row["name"] for row in self.db.execute("PRAGMA table_info(queue)")]
+            if "voice" not in have:
+                self.db.execute("ALTER TABLE queue ADD COLUMN voice INTEGER NOT NULL DEFAULT 0")
             have = [row["name"] for row in self.db.execute("PRAGMA table_info(chats)")]
             if "web_search" not in have:
                 self.db.execute("ALTER TABLE chats ADD COLUMN web_search INTEGER NOT NULL DEFAULT 0")
@@ -221,6 +229,7 @@ class Store:
         if row:
             row["attachments"] = json.loads(row["attachments"]) if row.get("attachments") else []
             row["searches"] = json.loads(row["searches"]) if row.get("searches") else []
+            row["voice"] = bool(row.get("voice"))
         return row
 
     def list_messages(self, chat_id):
@@ -230,12 +239,15 @@ class Store:
     def get_message(self, message_id):
         return self._message(self._one("SELECT * FROM messages WHERE id=?", (message_id,)))
 
-    def add_message(self, chat_id, role, content="", status="done", attachments=None):
-        """attachments: text files sent along with a message, as [{"name": ..., "text": ...}]."""
+    def add_message(self, chat_id, role, content="", status="done", attachments=None, voice=False):
+        """attachments: text files sent along with a message, as [{"name": ..., "text": ...}].
+        voice: the message was spoken, and its reply is read aloud (gen.VOICE_NOTE)."""
         with self.lock:
             cur = self._run(
-                "INSERT INTO messages(chat_id, role, content, status, created, attachments) VALUES(?, ?, ?, ?, ?, ?)",
-                (chat_id, role, content, status, time.time(), json.dumps(attachments) if attachments else None),
+                "INSERT INTO messages(chat_id, role, content, status, created, attachments, voice) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?)",
+                (chat_id, role, content, status, time.time(), json.dumps(attachments) if attachments else None,
+                 int(bool(voice))),
             )
             self.touch_chat(chat_id)
             return cur.lastrowid
@@ -260,6 +272,7 @@ class Store:
         if row:
             row["attachments"] = json.loads(row["attachments"]) if row.get("attachments") else []
             row["steer"] = bool(row["steer"])
+            row["voice"] = bool(row.get("voice"))
         return row
 
     def list_queue(self, chat_id):
@@ -267,10 +280,11 @@ class Store:
         rows = self._all("SELECT * FROM queue WHERE chat_id=? ORDER BY steer DESC, id", (chat_id,))
         return [self._queued(row) for row in rows]
 
-    def add_queued(self, chat_id, content, attachments=None, search=None, steer=False):
+    def add_queued(self, chat_id, content, attachments=None, search=None, steer=False, voice=False):
         cur = self._run(
-            "INSERT INTO queue(chat_id, content, attachments, search, steer, created) VALUES(?, ?, ?, ?, ?, ?)",
-            (chat_id, content, json.dumps(attachments) if attachments else None, search, int(bool(steer)), time.time()),
+            "INSERT INTO queue(chat_id, content, attachments, search, steer, created, voice) VALUES(?, ?, ?, ?, ?, ?, ?)",
+            (chat_id, content, json.dumps(attachments) if attachments else None, search, int(bool(steer)), time.time(),
+             int(bool(voice))),
         )
         return cur.lastrowid
 

@@ -28,6 +28,7 @@ final class Commands {
             {"redo", "Write the last reply again", ""},
             {"stop", "Stop the reply being written", ""},
             {"prompts", "Add or change your saved prompts", ""},
+            {"voice", "Talk to the model and hear its answer: files and settings", ""},
     };
     private static final int MOST = 60; // the list scrolls
 
@@ -180,6 +181,9 @@ final class Commands {
                 break;
             case "prompts":
                 Sheets.prompts(a);
+                break;
+            case "voice":
+                VoiceSheet.show(a);
                 break;
             case "context":
                 ContextSheet.show(a);

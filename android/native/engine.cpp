@@ -1185,6 +1185,10 @@ bool is_loaded() {
     return g_facts.loaded;
 }
 
+bool is_busy() {
+    return g_busy.load() || g_warming.load();
+}
+
 std::string stats() {
     facts        now;
     thread_facts threads;

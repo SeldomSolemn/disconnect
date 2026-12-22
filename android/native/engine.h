@@ -30,6 +30,10 @@ std::string load(const std::string & path, int n_ctx, int n_threads);
 void unload();
 bool is_loaded();
 
+// Whether a load, a reply or a warm() is running right now. From any thread; does not wait. The voice asks, to
+// keep off the cores the model computes on (voice.cpp).
+bool is_busy();
+
 // {"loaded", "busy", "name", "path", "n_ctx", "n_ctx_train", "size_bytes", "n_params", "rss_bytes", "template",
 //  "thinking", "system"} as JSON, and how the model computes, for the app to show:
 //    "backend_lib"                    the libggml-cpu-*.so that was picked for this processor ("" when built in)

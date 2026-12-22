@@ -1,7 +1,8 @@
 // The bridge between local.qwenchat.LocalLlama and engine.cpp. Text crosses as UTF-8 bytes in both
-// directions: JNI's own string calls use a modified UTF-8 that garbles characters outside the basic plane.
+// directions (jni_bytes.h).
 
 #include "engine.h"
+#include "jni_bytes.h"
 
 #include <jni.h>
 
@@ -9,25 +10,8 @@
 
 namespace {
 
-std::string text_of(JNIEnv * env, jbyteArray bytes) {
-    if (bytes == nullptr) {
-        return "";
-    }
-    const jsize n = env->GetArrayLength(bytes);
-    std::string text((size_t) n, '\0');
-    if (n > 0) {
-        env->GetByteArrayRegion(bytes, 0, n, reinterpret_cast<jbyte *>(&text[0]));
-    }
-    return text;
-}
-
-jbyteArray bytes_of(JNIEnv * env, const std::string & text) {
-    jbyteArray bytes = env->NewByteArray((jsize) text.size());
-    if (bytes != nullptr && !text.empty()) {
-        env->SetByteArrayRegion(bytes, 0, (jsize) text.size(), reinterpret_cast<const jbyte *>(text.data()));
-    }
-    return bytes;
-}
+using disconnect::bytes_of;
+using disconnect::text_of;
 
 // Hands pieces to a LocalLlama.Sink. When the Java side throws, the generation is cancelled and the exception
 // is left pending: no further JNI call is made, and Java sees it when the native method returns.

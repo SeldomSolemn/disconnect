@@ -70,6 +70,12 @@ final class Phone {
     private static final int SEARCH_ITEMS = 4, SEARCH_SNIPPET = 250, SEARCH_CHARS = 1400;
     private static final String SEARCH_LIMIT = "Search limit reached for this turn. Answer using the results you already have, or call ask_desktop if you need deeper research.";
     private static final int MAX_CALLS = 8; // tool calls in one reply
+    /**
+     * What the model reads at the end of a message that was spoken, in the words the server uses (gen.VOICE_NOTE).
+     * It is part of the message and not of the instructions, so what the model has read so far stays as it was.
+     */
+    static final String VOICE_NOTE = "[From the app: this message was spoken, and your reply is read aloud. Answer in a few short, plain "
+            + "sentences, as you would say them. No lists, tables, headings or code unless asked for.]";
     private static final long FIRST_ID = 9_000_000_000_000L; // ids of messages the server has not got yet
     private static final double TRIM_TO = 0.6; // when the oldest messages have to go, down to this share of the room
 
@@ -233,6 +239,7 @@ final class Phone {
     /** What the notification of PhoneService says, or null when nothing is going on. */
     String activity() {
         PhoneModels.Transfer t = models.transfer();
+        if (t == null && app.voice != null) t = app.voice.files.store.transfer(); // a file of the voice
         if (reply != null) return waiting() ? "The reply on the phone waits for your answer" : "Writing a reply on the phone…";
         if (t != null) {
             String share = t.total > 0 ? " · " + Math.min(100, Math.round(100.0 * t.done / t.total)) + "%" : "";
@@ -627,6 +634,7 @@ final class Phone {
                     put(data.optJSONObject("chat"), "title", line.length() > 60 ? line.substring(0, 60) + "…" : line);
                 }
                 user = local ? LocalStore.add(data, "user", blocks + content, "done") : provisional(messages, "user", blocks + content, "done");
+                if (body.optBoolean("voice")) put(user, "voice", true); // spoken: the reply is read aloud (see VOICE_NOTE)
                 // until the reply is done the server has nothing of this exchange: should the app be killed
                 // meanwhile, the message comes back as that chat's draft (see the constructor)
                 if (!local && !content.trim().isEmpty()) sp.edit().putString("pending." + id, content).apply();
@@ -647,6 +655,12 @@ final class Phone {
         notifyChanged();
         worker.execute(r::run);
         return r.view();
+    }
+
+    /** {@code sent} with the mark of a spoken message, when {@code message} has it. */
+    private static JSONObject spoken(JSONObject message, JSONObject sent) {
+        if (message.optBoolean("voice")) put(sent, "voice", true);
+        return sent;
     }
 
     /** A message of a server's chat that the server has not got yet: its id is one no stored message can have. */
@@ -714,6 +728,8 @@ final class Phone {
         final AtomicBoolean cancel = new AtomicBoolean(false);
         String phase = "starting";
         boolean finished;
+        /** Told once, with {"t": "final"}: from here on the answer only grows, so it can be read aloud. */
+        boolean settled;
         volatile boolean discarded; // its chat was deleted: nothing of it is saved or sent
         volatile JSONObject asking;
         /** Set when the desktop model answered a question of the phone's model and its answer is this reply. */
@@ -746,6 +762,17 @@ final class Phone {
             notifyAll();
         }
 
+        /**
+         * Nothing that is in the answer from here on is taken back: no call can follow. Told at the start of a round
+         * that is not offered tools, and otherwise when a round has ended without a call, as the server does it.
+         */
+        synchronized void settle() {
+            if (settled) return;
+            settled = true;
+            events.add(Api.json("t", "final"));
+            notifyAll();
+        }
+
         void phase(String next) {
             synchronized (this) {
                 if (next.equals(phase)) return;
@@ -765,7 +792,7 @@ final class Phone {
                 JSONObject copy = new JSONObject(shown(data).toString());
                 if (!finished) {
                     copy.put("live", Api.json("message_id", assistant.optLong("id"), "seq", events.size(), "phase", phase,
-                            "started", started / 1000.0, "asking", asking, "by", "phone"));
+                            "started", started / 1000.0, "asking", asking, "by", "phone", "final", settled));
                 }
                 return copy;
             } catch (JSONException e) {
@@ -852,6 +879,7 @@ final class Phone {
                 if (user) mine++;
                 if (m.optLong("id") < first || !user && !"assistant".equals(role) || text.trim().isEmpty()) continue;
                 if (user && clock) text = stamp(sent(mine, text, m.optDouble("created", 0))) + "\n" + text;
+                if (user && m.optBoolean("voice")) text = text + "\n\n" + VOICE_NOTE;
                 out.put(Api.json("role", role, "content", text));
             }
             return out;
@@ -937,6 +965,7 @@ final class Phone {
                     }
                 }
                 final int before = content.length();
+                if (!more || toolsJson.isEmpty()) settle(); // no call can follow this round: what it writes is the answer
                 JSONObject out = LocalLlama.chat(joined(system, history, steps).toString(), more ? toolsJson : "", think, -1f, 0f, 0, (thought, text) -> {
                     if (cancel.get()) LocalLlama.cancel(); // a stop that came just as this round began is not lost
                     if (thought) {
@@ -976,7 +1005,10 @@ final class Phone {
                 written += out.optLong("completion_tokens");
                 seconds += out.optDouble("gen_ms", 0) / 1000.0;
                 JSONArray wanted = out.optJSONArray("tool_calls");
-                if (wanted == null || wanted.length() == 0 || !more) break;
+                if (wanted == null || wanted.length() == 0 || !more) {
+                    settle(); // the round ended without a call: its text is the answer
+                    break;
+                }
 
                 // a line written before a call was a step, not the answer: it goes back to the model with the call
                 String said;
@@ -1015,7 +1047,10 @@ final class Phone {
                 }
                 JSONObject turn = Api.json("role", "assistant", "content", said, "tool_calls", made);
                 if (!out.optString("reasoning").isEmpty()) put(turn, "reasoning_content", out.optString("reasoning"));
-                if (handedOver) break;
+                if (handedOver) {
+                    settle(); // the desktop model's answer is whole and stays
+                    break;
+                }
                 steps.put(turn);
                 for (JSONObject result : results) steps.put(result);
                 synchronized (this) {
@@ -1445,7 +1480,7 @@ final class Phone {
                 if (local) store.delete(chatId); // deleted while it was being written: nothing of it stays
             } else if (!local) {
                 JSONArray sent = new JSONArray();
-                if (user != null) sent.put(Api.json("role", "user", "content", user.optString("content")));
+                if (user != null) sent.put(spoken(user, Api.json("role", "user", "content", user.optString("content"))));
                 sent.put(Api.json("role", "assistant", "content", assistant.optString("content"), "reasoning", assistant.optString("reasoning"),
                         "status", status, "error", error, "stats", stats, "calls", calls));
                 JSONObject body = Api.json("messages", sent);
@@ -1496,7 +1531,7 @@ final class Phone {
                     JSONObject m = messages.optJSONObject(i);
                     if (m == null) continue;
                     JSONObject added = LocalStore.add(copy, m.optString("role"), m.optString("content"), m.optString("status", "done"));
-                    for (String key : new String[]{"reasoning", "error", "stats", "searches", "attachments", "created"}) {
+                    for (String key : new String[]{"reasoning", "error", "stats", "searches", "attachments", "created", "voice"}) {
                         if (m.has(key)) put(added, key, m.opt(key));
                     }
                 }
@@ -1599,7 +1634,7 @@ final class Phone {
                     JSONObject m = messages.optJSONObject(i);
                     if (m == null) continue;
                     if ("user".equals(m.optString("role"))) {
-                        if (!m.optString("content").trim().isEmpty()) sent.put(Api.json("role", "user", "content", m.optString("content")));
+                        if (!m.optString("content").trim().isEmpty()) sent.put(spoken(m, Api.json("role", "user", "content", m.optString("content"))));
                     } else {
                         String status = m.optString("status", "done");
                         sent.put(Api.json("role", "assistant", "content", m.optString("content"), "reasoning", m.optString("reasoning"),

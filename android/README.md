@@ -12,13 +12,19 @@ is locked, thinking levels, and start / switch / stop of the model. No browser i
   on the phone can do on the phone: setting alarms and timers, seeing whether the phone is on Wi-Fi, on the
   mobile network or offline, and five that Android asks you about the first time they are needed, namely
   reading contacts, reading the calendar, the approximate location (for the weather where you are), placing
-  calls and sending text messages. No analytics, no crash reporting, no push service, nothing in backups.
+  calls and sending text messages. The microphone, which Android also asks about, for talking to the model:
+  it is open only while its button is held or, after a tap, until you stop talking, and what it hears becomes
+  text on the phone itself. No analytics, no crash reporting, no push service, nothing in backups.
   The app connects to your server. The one other place it connects to on its own is open-meteo.com, a free
   weather service without accounts, when the model on the phone looks up the weather and you allow it: the
   place asked about is sent, or the phone's position rounded to about a kilometre, and nothing else.
 - A model can run on the phone itself (llama.cpp, compiled into the app for 64-bit ARM, on the
   processor only). Its file is downloaded from your server, or picked from the phone's storage; it
   is never part of the APK. A chat with it needs no connection at all.
+- It can be talked to, and reads the answer aloud, with the desktop model and with the one on the phone:
+  whisper.cpp hears and the Phonon voice speaks, both on the phone's processor, in the same library as the
+  on-device model. Their three files (about 150 MB) are downloaded when you ask for it, never with the APK.
+  No sound leaves the phone.
 - The server address is typed in on first start; nothing about any server is built into the APK.
 - HTTPS only. Plain http is accepted for `127.0.0.1` / `localhost` alone, which is how the app is
   tried over a USB cable.
@@ -55,7 +61,11 @@ For a new version raise `NAME` and `CODE` in `src/local/qwenchat/Version.java`.
 
 `build-native.sh` needs the Android NDK (the newest one under `$ANDROID_SDK_ROOT/ndk`, or `ANDROID_NDK`;
 `sdkmanager "ndk;27.3.13750724"` installs the one this was built with), CMake and Ninja, and a checkout
-of llama.cpp: `LLAMA_CPP_DIR`, by default `~/src/llama.cpp`. Nothing is written to that checkout.
+of llama.cpp: `LLAMA_CPP_DIR`, by default `build/llama-src` when that is there, else `~/src/llama.cpp`.
+Nothing is written to that checkout, so the change this app is built with (`patches/`: the mapped pages of
+weights that were repacked are dropped) is applied to a copy, `cp -r` of the checkout to `build/llama-src` and
+`patch -p1 -d build/llama-src < patches/0001-mmap-drop-repacked-pages.patch`; the script says so when it builds
+from a tree without it.
 The commit it was built from is kept in `build/native/lib/llama.cpp.commit`. The first build downloads one
 thing, the sources of Arm's KleidiAI kernels (the release archive llama.cpp's own build names and checks
 against a hash, from github.com/ARM-software/kleidiai), into `build/native/deps`, where `--clean` leaves it;
@@ -64,6 +74,17 @@ against a hash, from github.com/ARM-software/kleidiai), into `build/native/deps`
 - `native/engine.cpp` is the engine (load, the chat template stored in the model file, generation, tool
   calls); `native/cores.h` decides which cores it computes on; `native/llama_jni.cpp` is the bridge to
   `LocalLlama.java`. They become `libdisconnect_llama.so`.
+- The voice is in the same library: `native/voice.cpp` hears with whisper.cpp and speaks with the Phonon
+  voice, `native/voice_jni.cpp` is the bridge to `LocalVoice.java`. It needs a checkout of whisper.cpp
+  (`WHISPER_CPP_DIR`, by default `build/whisper-src` when that is there, else `~/src/whisper.cpp`;
+  `git clone https://github.com/ggml-org/whisper.cpp build/whisper-src` puts one there; its commit is kept in
+  `build/native/lib/whisper.cpp.commit`). Of whisper.cpp only `src/whisper.cpp` is compiled, against the
+  ggml that llama.cpp brings, so there is one ggml in the app and not two; nothing of whisper.cpp's own
+  build is used. The voice is run by llama.cpp's own `libmtmd.so` (`LLAMA_BUILD_MTMD`), which knows the
+  Phonon model; it adds about 2.5 MB to the APK, whisper.cpp about 0.4 MB. Both compute on the processor
+  with ggml's threads, like the model: on the fast cores when the model is idle, and on the small ones
+  while the model on the phone writes, so that reading aloud does not slow the reply down (`seat_voice` in
+  `native/cores.h`). Licences: whisper.cpp is MIT (`native/whisper.cpp.LICENSE`).
 - llama.cpp is built the way its own Android example is: one `libggml-cpu-*.so` per generation of ARM
   processors (ARMv8.0, 8.2 with dot product, 8.2 with half floats, 8.6 with i8mm, 9.0 with SVE2, and two for
   9.2 with SME), and the one that fits the phone is picked when the app starts. A Tensor G4 should get the
@@ -106,12 +127,41 @@ against a hash, from github.com/ARM-software/kleidiai), into `build/native/deps`
   `host_test --vocab FILE.gguf [TEMPLATE.jinja]` tries the tokenizer and the template without any model
   weights; `host_test --cores` tries the choice of cores, and what the engine counts on from ggml's pool of
   threads (by adding two small vectors, no model); `host_test MODEL.gguf` loads a model on the processor
-  and tries generation, chat, reuse of the context, a tool call and stopping.
+  and tries generation, chat, reuse of the context, a tool call and stopping; `host_test --voice STT.bin
+  TTS.gguf VOICES.gguf [SAMPLE.wav]` tries the voice with its three files: it hears a recording, speaks in
+  every voice of the file and hears itself back, and stops in the middle of a sentence.
 
 0.13.0 ran Qwen3.5 4B (Q4_K_M) on a Pixel 9 Pro XL at about 5 tokens a second. What 0.13.1 changes for speed
 (the threads and their cores, KleidiAI, the 8-bit attention memory) is built and checked as above, and the
 choice of cores and the pool of threads are tried with `host_test --cores`; none of it has been run on a
 phone yet, with a model's weights or without, and the KleidiAI kernels cannot be run on the desk machine at all.
+
+### The voice's files
+
+The app needs three files to hear and speak, and has none of them in the APK: a whisper.cpp model
+(`ggml-base.en-q5_1.bin`, 60 MB), the Phonon 31M model (`phonon-31m-en-Q8_0.gguf`, 22 MB) and Phonon's voices
+file (`mmproj-phonon-31m-en-F32.gguf`, 72 MB), which holds the decoder and the voices. The voice sheet downloads
+them, from where your server says (`GET /api/voice-files`), and without a server from Hugging Face, each at a
+fixed revision and checked against its SHA-256 (`VoiceFiles.java` has the list; `qwenchat/voice.py` the same
+one). English only.
+
+The public voices file has one voice, "default". Gradium publishes more voices for the 31M model, among them
+Tilly (`gradium/phonon-voices`, Apache 2.0); llama.cpp reads a voice from the voices file, so a file with more
+voices in it is made once, on a computer, with llama.cpp's converter:
+
+    # the model as its makers publish it, and the voices to put in beside it
+    hf download gradium/phonon-31m-en --local-dir phonon-31m-en
+    hf download gradium/phonon-voices voices/4rdlkbxRv4m3UQTW.safetensors --local-dir phonon-voices
+    mkdir -p phonon-31m-en/voices
+    cp phonon-voices/voices/4rdlkbxRv4m3UQTW.safetensors phonon-31m-en/voices/Tilly.safetensors
+    pip install -r llama.cpp/requirements/requirements-convert_hf_to_gguf.txt
+    python3 llama.cpp/convert_hf_to_gguf.py phonon-31m-en --mmproj --outtype f32 \
+        --outfile mmproj-phonon-31m-en-tilly-F32.gguf
+
+Every `voices/NAME.safetensors` in the folder becomes the voice `NAME`. Put the result into
+`<phone_models_dir>/voice/` on the server: the voice sheet then offers it in place of the public file, and
+"Voice" in the sheet chooses among its voices. The app asks for Tilly and takes the file's first voice when
+there is no Tilly in it. (The converter did not run with Python 3.14 here; 3.12 did.)
 
 ## Install
 
@@ -142,7 +192,21 @@ To try it at the desk without any proxy:
   matching ones float in a list above the message box, the best match marked: tap one, or take the
   marked one with Enter or the send button. Back, or a touch beside the list, puts it away and
   leaves what was typed; a tap on the message box brings it back. The commands: `/new`, `/model [short|everyday|desk|full|off]`, `/think [level]`, `/instructions [text|clear]`,
-  `/web [ask|on|off]`, `/tools`, `/skill name`, `/context`, `/compact [what to attend to]`, `/redo`, `/stop`, `/prompts`. Anything else that starts with `/` (a path, say) is sent as a message.
+  `/web [ask|on|off]`, `/tools`, `/skill name`, `/context`, `/compact [what to attend to]`, `/redo`, `/stop`, `/prompts`, `/voice`. Anything else that starts with `/` (a path, say) is sent as a message.
+- **Voice.** The microphone in the message box. Hold it and talk; let go, and what you said is sent. Or tap it
+  and talk: it is sent when you have stopped talking for about a second (a tap sends it at once). The answer
+  to a spoken message is read aloud, sentence by sentence while it is still being written; a message that was
+  typed is answered in writing as before. A tap on the microphone, or on the line above the message box,
+  stops the reading; holding the microphone stops it and listens. Only the answer is read: never the model's
+  thinking, never a line it wrote before using a tool, never a tool's result. While tools are offered that
+  is only certain once the model has stopped calling them, so the reading starts then; without tools it
+  starts with the first sentence. Code and formulas stay on the screen ("The code is on screen."), and so
+  does the question when the model asks to use a tool: the reading waits until you have answered. The model
+  is told that the message was spoken and answers in a few plain sentences. With "hands-free" on (the voice
+  sheet), the microphone opens again when the answer has been read to its end; the microphone and the voice
+  are never on at the same time, so the phone does not hear itself. All of it stops when the app leaves the
+  screen. The first use opens the voice sheet (also `/voice`, or Settings), which downloads the three files,
+  chooses the voice, and shows how long hearing and speaking took the last time.
 - **Saved prompts.** Text kept on the server under a name (Settings, or `/prompts`). `/name` puts it
   in the message box; sending `/name more text` sends the prompt followed by your text.
 - **Files.** The paperclip, or "Share" from another app, attaches text files (UTF-8, up to 1 MB each,
@@ -339,6 +403,16 @@ That build is debuggable and is not meant for the phone.
                           calendar, battery and network, and the weather; and how each tool is described to the model
       PhoneService.java   keeps a download or a reply on the phone going while the app is off the screen
       LocalStore.java     chats kept on the phone
+      Voice.java          talking with the model: the microphone, what was said as text, the answer read aloud
+      LocalVoice.java     hearing and speaking on the phone: the Java side of native/voice_jni.cpp
+      SpeechGate.java     tells a voice from the room: where the talking begins and when it is over
+      Speakable.java      an answer as words to say: sentence by sentence, without markup and code, numbers written out
+      VoiceFiles.java     the voice's three files: which ones, download, check
+      VoiceSheet.java     the voice sheet: files, hands-free, which voice, the last timings
       Ui.java  Msg.java  Version.java
     native/               engine.cpp, cores.h, llama_jni.cpp, CMakeLists.txt: llama.cpp for the phone (see Build)
+                          voice.cpp, voice_jni.cpp: whisper.cpp and the Phonon voice
+    tests/                small programs that try the parts without Android in them on this computer:
+                          javac -d /tmp/t src/local/qwenchat/Speakable.java tests/SpeakableTest.java && java -cp /tmp/t local.qwenchat.SpeakableTest
+                          (likewise SpeechGate, ChatDates, WeatherPlace)
     res/                  colours (light and dark), icons, network and backup rules

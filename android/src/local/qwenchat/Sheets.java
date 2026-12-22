@@ -838,6 +838,16 @@ final class Sheets {
         });
         box.addView(notify, gap(a, 10));
 
+        box.addView(section(a, "Voice"));
+        box.addView(Ui.text(a, "Talk to the model with the microphone in the message box, and hear its answer. Hearing and speaking both "
+                + "happen on this phone.", 14, R.color.muted), gap(a, 6));
+        TextView voice = Ui.button(a, "Voice…", Ui.PLAIN);
+        voice.setOnClickListener(v -> {
+            dialog.dismiss();
+            VoiceSheet.show(a);
+        });
+        box.addView(voice, gap(a, 10));
+
         box.addView(section(a, "Assistant panel"));
         box.addView(Ui.text(a, "When this app is the phone's digital assistant, the assistant gesture brings up a small panel over "
                 + "whatever is on the screen. A tap beside the panel puts it away; as a bubble, a chat stays at the edge of the screen "

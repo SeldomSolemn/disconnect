@@ -33,10 +33,15 @@ import java.util.Locale;
  * (GET /api/phone-models) is the first source; a list that points at a public host works the same way, and a file
  * that is already on the phone can be brought in with Android's file picker. A downloaded file counts only once
  * its SHA-256 is the one the list gave. The files live in the app's private storage, never in the APK.
+ *
+ * The files of the voice (VoiceFiles) are listed, fetched and checked by a second one of these, with a folder,
+ * a list on the server and remembered state of its own.
  */
 final class PhoneModels {
     static final class Entry {
         String id = "", name = "", filename = "", url = "", sha256 = "", error;
+        /** For a file of the voice, what it is for: "stt", "tts" or "tts_voices". Empty for a model. */
+        String role = "";
         long size;
         int context = 8192;
         boolean imported;
@@ -52,12 +57,13 @@ final class PhoneModels {
             e.context = o.optInt("context_default", 8192);
             e.error = Api.str(o, "error");
             e.imported = o.optBoolean("imported");
+            e.role = o.optString("role");
             return e;
         }
 
         JSONObject json() {
             return Api.json("id", id, "name", name, "filename", filename, "download_url", url, "sha256", sha256,
-                    "size_bytes", size, "context_default", context, "imported", imported);
+                    "size_bytes", size, "context_default", context, "imported", imported, "role", role);
         }
     }
 
@@ -83,6 +89,8 @@ final class PhoneModels {
     private final Api api;
     private final SharedPreferences sp;
     private final Handler main = new Handler(Looper.getMainLooper());
+    /** Where the server lists these files, the name of the list in its answer, and how a file's name ends here. */
+    private final String route, listed, suffix;
     final File dir;
     private volatile Transfer transfer;
     /** What went wrong with the last download or import, until the next one starts; shown in the model sheet. */
@@ -95,10 +103,18 @@ final class PhoneModels {
     volatile Runnable filesChanged;
 
     PhoneModels(Context context, Api api) {
+        this(context, api, "phone", "models", "/api/phone-models", "models", ".gguf");
+    }
+
+    /** Files of another kind, kept apart: remembered in {@code prefs}, stored in {@code folder}, listed by {@code route}. */
+    PhoneModels(Context context, Api api, String prefs, String folder, String route, String listed, String suffix) {
         this.context = context;
         this.api = api;
-        sp = context.getSharedPreferences("phone", Context.MODE_PRIVATE);
-        dir = new File(context.getFilesDir(), "models");
+        this.route = route;
+        this.listed = listed;
+        this.suffix = suffix;
+        sp = context.getSharedPreferences(prefs, Context.MODE_PRIVATE);
+        dir = new File(context.getFilesDir(), folder);
     }
 
     // ---- what there is ---------------------------------------------------------------------
@@ -156,11 +172,11 @@ final class PhoneModels {
     }
 
     File file(Entry e) {
-        return new File(dir, e.id + ".gguf");
+        return new File(dir, e.id + suffix);
     }
 
     private File part(String id) {
-        return new File(dir, id + ".gguf.part");
+        return new File(dir, id + suffix + ".part");
     }
 
     /** Bytes of a download that broke off, waiting to be continued. */
@@ -230,8 +246,8 @@ final class PhoneModels {
     void refresh(Runnable done) {
         new Thread(() -> {
             try {
-                JSONObject result = api.request("GET", "/api/phone-models", null);
-                JSONArray rows = result.optJSONArray("models");
+                JSONObject result = api.request("GET", route, null);
+                JSONArray rows = result.optJSONArray(listed);
                 synchronized (this) {
                     sp.edit().putString("offered", rows == null ? "[]" : rows.toString()).apply();
                 }
@@ -287,8 +303,10 @@ final class PhoneModels {
     private synchronized void finish(Transfer t, String error) {
         if (transfer == t) transfer = null;
         problem = error;
-        PhoneService.update(context);
+        // in this order: whoever is told that a file has arrived may start the next one (the voice's files come
+        // one after the other), and the service that keeps downloads going must not see the gap between them
         notifyFiles();
+        PhoneService.update(context);
     }
 
     /** A failure that is said as it is, in place of "could not reach the server". */
@@ -310,7 +328,7 @@ final class PhoneModels {
             }
             if (have == e.size) break;
             if (dir.getUsableSpace() < e.size - have + SPARE) {
-                throw new Stop("Not enough free storage: this model needs " + Ui.bytes(e.size - have) + " more, and the phone has " + Ui.bytes(dir.getUsableSpace()) + " free.");
+                throw new Stop("Not enough free storage: this file needs " + Ui.bytes(e.size - have) + " more, and the phone has " + Ui.bytes(dir.getUsableSpace()) + " free.");
             }
             if (t.cancel) throw new Stop("Stopped.");
             long before = have;
@@ -364,7 +382,7 @@ final class PhoneModels {
             }
             int status = c.getResponseCode();
             if (status == 401) throw new Stop("Sign in to the server again, then continue the download.");
-            if (status == 404) throw new Stop("That model file is not on the server any more.");
+            if (status == 404) throw new Stop("That file is not there any more (" + e.filename + ").");
             if (status == 409) throw new Stop("The server does not hand this file out: it does not match its checksum there.");
             if (status == 416) { // the part is as long as the file, or longer
                 if (have != e.size) part.delete();

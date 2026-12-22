@@ -136,6 +136,10 @@ so far plus the current event number, which is what a client uses when it comes 
 Text the model writes right before a tool call is a step, not part of the answer: it has gone out as
 `c` events by then, so an `{"t": "answer", "d": "..."}` event follows with the answer as it now stands
 (usually empty), in place of what the client has shown, and the line goes to the thinking as an `r` event.
+A reply says once, with `{"t": "final"}`, that this cannot happen any more: no tool call can follow, so what the
+answer holds now stays and everything after it is added to it. A reply that is offered no tools says so before
+its first word; one with tools says so when a round has ended without a call. A client that reads the answer
+aloud starts there (the chat's `live` object carries `"final"` as well, for a client that joins later).
 
 A message can carry text files (`"attachments": [{"name": ..., "text": ...}]` in the send request).
 They are stored with the message and put in front of it, each as a named block, when the
@@ -410,6 +414,31 @@ each message goes to the one that is chosen at that moment, in the same chat.
 A chat that was begun with the phone's model while no server was involved is kept on the phone. It comes here,
 as a new chat, when a message in it is sent to the model that runs here.
 
+## Voice
+
+The Android app can be talked to, and reads the answer aloud. Both happen on the phone, in a chat with the
+model here as much as in a chat with the phone's own model: the phone turns speech into text (whisper.cpp),
+the text is sent the way a typed message is, and the phone speaks the final answer (the Phonon voice, run by
+the llama.cpp the app already has). No sound reaches this machine, and nothing here listens or speaks: no
+process, no thread, no memory, on the processor or the graphics card. What the gateway does for it:
+
+- **The final answer.** The `final` event above: the app reads nothing aloud before it, so neither the model's
+  thinking nor a line it wrote before a tool call nor a tool's result is ever spoken.
+- **A spoken message.** `"voice": true` in the send request marks the message as spoken. It is stored with the
+  message (and with a waiting one), and the model reads a note at the end of that message: its reply is read
+  aloud, so a few short, plain sentences, no lists, tables, headings or code unless asked for. The note is
+  part of the message, not of the instructions, so what the model has already read of the conversation stays
+  as it was. Messages that were typed are not changed.
+- **The voice's files.** `GET /api/voice-files` lists the three files the phone needs, in the shape of a phone
+  model: `{"files": [{"role": "stt" | "tts" | "tts_voices", "id", "name", "filename", "size_bytes", "sha256",
+  "download_url"}]}`. With nothing set up they are public files on Hugging Face (whisper.cpp's `base.en`, and
+  Phonon 31M with its voices file; about 150 MB together), each at a fixed revision and with its SHA-256: the
+  phone downloads them when you ask for it in the app's voice sheet, checks them, and fetches nothing after
+  that. A file in `<phone_models_dir>/voice/` takes the place of the public file of its role and is handed out
+  by the gateway like a phone model (`GET /api/voice-files/<id>/file`): `*.bin` is the model that hears,
+  `mmproj-*.gguf` the voices file, any other `.gguf` the model that speaks. That is how a voices file with
+  more voices in it gets to the phone (`android/README.md` says how one is made).
+
 ## Queue, steering, pins
 
 While a reply is being written, `POST /api/chats/<id>/send` with `"when": "queue"` keeps the message
@@ -468,7 +497,9 @@ it is refused. It cannot give a position: a call for the location is answered wi
 `tests/fake_llama.py` is a stand-in model server; the tests run the real gateway against it. Web
 search is tested against a stand-in search service inside the tests and MCP against
 `tests/fake_mcp.py`; no test goes to the internet. `tests/test_phone.py` tries the list of phone models and the
-download in parts with a small made-up file, and the question from the phone's model against the stand-in. `tests/test_sandbox.py` tries the box for running
+download in parts with a small made-up file, and the question from the phone's model against the stand-in.
+`tests/test_voice.py` tries the `final` event with and without tools (nothing that is taken back comes after
+it), the note on a spoken message, and the list of voice files. `tests/test_sandbox.py` tries the box for running
 code directly (skipped where bubblewrap is missing).
 
 ## Layout
@@ -478,6 +509,7 @@ code directly (skipped where bubblewrap is missing).
                 compact.py (notes in place of older messages)
                 model.py (start/stop)
                 phone.py (model files for the phone)  ask.py (a question from the phone's model)
+                voice.py (the voice's files for the phone)
                 app.py (HTTP)
     cli/        qchat, the terminal client
     android/    the Android app (plain Java, built by a script; see android/README.md)

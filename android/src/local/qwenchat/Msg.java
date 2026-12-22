@@ -16,6 +16,8 @@ final class Msg {
      * The name is from when web searches were the only kind.
      */
     JSONArray searches = new JSONArray();
+    /** A message of yours that was spoken: its answer is read aloud, and the model was told so. */
+    boolean voice;
 
     static Msg from(JSONObject o) {
         Msg m = new Msg();
@@ -39,6 +41,7 @@ final class Msg {
         }
         JSONArray searches = o.optJSONArray("searches");
         if (searches != null) m.searches = searches;
+        m.voice = o.optBoolean("voice");
         return m;
     }
 
@@ -47,7 +50,7 @@ final class Msg {
         JSONArray files = new JSONArray();
         for (int i = 0; i < fileNames.length; i++) files.put(Api.json("name", fileNames[i], "chars", fileChars[i]));
         return Api.json("id", id, "role", role, "content", content, "reasoning", reasoning, "status", status, "error", error,
-                "stats", stats, "searches", searches, "attachments", files);
+                "stats", stats, "searches", searches, "attachments", files, "voice", voice);
     }
 
     boolean isUser() {

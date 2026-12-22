@@ -10,10 +10,15 @@
 //                                 two small vectors
 //   host_test FILE.gguf [N_CTX]   everything the phone does: load, complete a text, answer a conversation,
 //                                 cancel. This runs the model on the processor, so pick a small one.
+//   host_test --voice STT.bin TTS.gguf VOICES.gguf [SAMPLE.wav]
+//                                 what voice mode does on the phone (voice.h): hears the sample (one channel,
+//                                 16 kHz, 16-bit; whisper.cpp has samples/jfk.wav), says a sentence in every
+//                                 voice of the file and hears it back, and stops in the middle of one
 //
 // Exit code 0 when every step did what it should.
 
 #include "engine.h"
+#include "voice.h"
 
 #include "cores.h"
 
@@ -21,6 +26,10 @@
 #include "ggml-cpu.h"
 #include "ggml.h"
 
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -159,6 +168,24 @@ void core_checks() {
     p                     = decide(blind, all, 0);
     check(blind.order.empty() && p.decode.empty() && p.n_decode == 4, "speeds that cannot be read: the same");
     check(core_list({0, 1, 2, 3, 7}) == "0-3,7" && core_list({}) == "", "a list of cores is written shortly");
+
+    // voice mode: alone it takes the fast cores, beside a reply of the phone's model the small ones
+    voice_seat seat = seat_voice(g4, 4, false);
+    check(core_list(seat.cores) == "4-7" && seat.n_threads == 4, "on a Tensor G4 the voice alone computes on the fast cores");
+    seat = seat_voice(g4, 2, false);
+    check(core_list(seat.cores) == "4-7" && seat.n_threads == 2, "with as many threads as are of use");
+    seat = seat_voice(g4, 4, true);
+    check(core_list(seat.cores) == "0-3" && seat.n_threads == 4, "beside the model it speaks on the four small ones");
+    seat = seat_voice(four, 4, true);
+    check(core_list(seat.cores) == "0-1" && seat.n_threads == 2, "which may be fewer than it would like");
+    seat = seat_voice(elite, 2, true);
+    check(seat.cores.empty() && seat.n_threads == 1, "without small cores it gets one thread beside the model, kept nowhere");
+    seat = seat_voice(elite, 4, false);
+    check(core_list(seat.cores) == "0-7" && seat.n_threads == 4, "and alone the cores the model reads prompts on");
+    seat = seat_voice(same, 4, false);
+    check(seat.cores.empty() && seat.n_threads == 4, "cores that are alike: its threads are kept nowhere");
+    seat = seat_voice(blind, 4, true);
+    check(seat.cores.empty() && seat.n_threads == 1, "speeds that cannot be read: the same");
 
     const core_plan here = read_cores();
     p                    = decide(here, std::vector<bool>(here.speed.size(), true), 0);
@@ -396,12 +423,235 @@ int tools_eval(const char * model, int n_ctx, const char * tools_file) {
 }
 } // namespace
 
+// ---- voice mode --------------------------------------------------------------------------------------------
+
+// The samples of a WAV file with one channel of 16-bit sound at 16 kHz, between -1 and 1; empty when it is not one.
+std::vector<float> read_wav(const char * path) {
+    std::ifstream     file(path, std::ios::binary);
+    std::vector<char> raw((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    std::vector<float> out;
+    if (raw.size() < 44 || memcmp(raw.data(), "RIFF", 4) != 0 || memcmp(raw.data() + 8, "WAVE", 4) != 0) {
+        return out;
+    }
+    uint16_t channels = 0, bits = 0;
+    uint32_t rate = 0;
+    for (size_t at = 12; at + 8 <= raw.size();) {
+        uint32_t size = 0;
+        memcpy(&size, raw.data() + at + 4, 4);
+        const char * body = raw.data() + at + 8;
+        if (memcmp(raw.data() + at, "fmt ", 4) == 0 && at + 8 + 16 <= raw.size()) {
+            memcpy(&channels, body + 2, 2);
+            memcpy(&rate, body + 4, 4);
+            memcpy(&bits, body + 14, 2);
+        } else if (memcmp(raw.data() + at, "data", 4) == 0) {
+            if (channels != 1 || bits != 16 || rate != (uint32_t) disconnect::voice::STT_SAMPLE_RATE) {
+                return out;
+            }
+            const size_t n = std::min((size_t) size, raw.size() - at - 8) / 2;
+            out.resize(n);
+            for (size_t i = 0; i < n; i++) {
+                int16_t v = 0;
+                memcpy(&v, body + i * 2, 2);
+                out[i] = v / 32768.0f;
+            }
+            return out;
+        }
+        at += 8 + size + (size & 1);
+    }
+    return out;
+}
+
+// Sound at another rate, by drawing a line between neighbouring samples: good enough to be heard back.
+std::vector<float> at_rate(const std::vector<float> & in, int from, int to) {
+    std::vector<float> out;
+    if (in.empty() || from <= 0 || to <= 0) {
+        return out;
+    }
+    const size_t n = (size_t) ((double) in.size() * to / from);
+    out.resize(n);
+    for (size_t i = 0; i < n; i++) {
+        const double at   = (double) i * from / to;
+        const size_t a    = (size_t) at;
+        const size_t b    = std::min(a + 1, in.size() - 1);
+        const double part = at - (double) a;
+        out[i]            = (float) (in[a] * (1.0 - part) + in[b] * part);
+    }
+    return out;
+}
+
+std::string lower(std::string text) {
+    for (char & c : text) {
+        c = (char) tolower((unsigned char) c);
+    }
+    return text;
+}
+
+std::string json_text(const std::string & json, const char * key) {
+    const std::string pat = std::string("\"") + key + "\":\"";
+    const size_t      pos = json.find(pat);
+    if (pos == std::string::npos) {
+        return "";
+    }
+    const size_t end = json.find('"', pos + pat.size());
+    return json.substr(pos + pat.size(), end == std::string::npos ? std::string::npos : end - pos - pat.size());
+}
+
+double json_num(const std::string & json, const char * key) {
+    const std::string pat = std::string("\"") + key + "\":";
+    const size_t      pos = json.find(pat);
+    return pos == std::string::npos ? -1.0 : strtod(json.c_str() + pos + pat.size(), nullptr);
+}
+
+int voice_checks(const char * stt_path, const char * tts_path, const char * voices_path, const char * wav_path) {
+    namespace voice = disconnect::voice;
+
+    check(!voice::stt_loaded() && !voice::tts_loaded(), "nothing is loaded before it is asked for");
+    check(has(voice::stt_transcribe(nullptr, 0), "\"error\""), "hearing without a model is an error, not a crash");
+    check(has(voice::tts_speak("Hello.", "", nullptr), "\"error\""), "so is speaking without one");
+    check(!voice::stt_load("/nonexistent/ggml-none.bin").empty() && !voice::stt_loaded(), "a file that is not there does not load");
+    check(!voice::tts_load("/nonexistent/a.gguf", "/nonexistent/b.gguf").empty() && !voice::tts_loaded(), "nor do voice files that are not there");
+
+    // ---- hearing
+    std::string error = voice::stt_load(stt_path);
+    check(error.empty() && voice::stt_loaded(), "the model that hears loads");
+    if (!error.empty()) {
+        printf("      %s\n", error.c_str());
+        return 1;
+    }
+    check(voice::stt_load(stt_path).empty(), "loading it again is nothing");
+    std::string result;
+    if (wav_path != nullptr) {
+        const std::vector<float> sample = read_wav(wav_path);
+        check(!sample.empty(), "the sample is 16 kHz, one channel, 16-bit");
+        result = voice::stt_transcribe(sample.data(), sample.size());
+        printf("%s\n", result.c_str());
+        const std::string heard = lower(json_text(result, "text"));
+        // (a small model hears "asked not" in whisper.cpp's sample as often as "ask not")
+        check(has(heard, "what your country can do for you") || (!heard.empty() && !has(wav_path, "jfk")), "the sample is heard");
+        printf("      %.1f s of sound read in %.0f ms on %ld threads\n", json_num(result, "audio_ms") / 1000.0, json_num(result, "ms"),
+               json_int(result, "threads"));
+        // the first seconds alone, as a short question would be: the encoder is given less to do
+        const size_t      four  = std::min(sample.size(), (size_t) voice::STT_SAMPLE_RATE * 9 / 2);
+        const std::string brief = voice::stt_transcribe(sample.data(), four);
+        printf("%s\n", brief.c_str());
+        check(!json_text(brief, "text").empty() && json_num(brief, "ms") < json_num(result, "ms"), "a shorter utterance is read sooner");
+    }
+    const std::vector<float> silence((size_t) voice::STT_SAMPLE_RATE * 2, 0.0f);
+    result = voice::stt_transcribe(silence.data(), silence.size());
+    printf("%s\n", result.c_str());
+    check(!has(result, "\"error\"") && !has(result, "BLANK") && !has(json_text(result, "text").c_str(), "["), "silence gives no marker for text");
+    result = voice::stt_transcribe(silence.data(), 800);
+    check(!has(result, "\"error\""), "a twentieth of a second is not too short to be given");
+
+    // ---- speaking
+    error = voice::tts_load(tts_path, voices_path);
+    check(error.empty() && voice::tts_loaded(), "the model that speaks loads");
+    if (!error.empty()) {
+        printf("      %s\n", error.c_str());
+        return 1;
+    }
+    const std::string info = voice::tts_info();
+    printf("%s\n", info.c_str());
+    const int rate = (int) json_int(info, "sample_rate");
+    check(has(info, "\"loaded\":true") && rate >= 16000 && has(info, "\"voices\":[\"default\""), "it says what it has: a rate and its voices, its own first");
+    std::vector<std::string> names;
+    for (size_t at = info.find("\"voices\":["), end = info.find(']', at); at != std::string::npos && at < end;) {
+        const size_t open = info.find('"', at + (names.empty() ? 10 : 1));
+        if (open == std::string::npos || open > end) {
+            break;
+        }
+        const size_t close = info.find('"', open + 1);
+        names.push_back(info.substr(open + 1, close - open - 1));
+        at = close;
+    }
+    check(!names.empty() && names[0] == "default", "the voices can be listed");
+
+    const char * SENTENCE = "The quick brown fox jumps over the lazy dog. Then it walks home slowly.";
+    for (const std::string & name : names) {
+        std::vector<float> sound;
+        int                pieces = 0;
+        size_t             first  = 0;
+        result = voice::tts_speak(SENTENCE, name, [&](const float * pcm, size_t n) {
+            if (pieces++ == 0) {
+                first = n;
+            }
+            sound.insert(sound.end(), pcm, pcm + n);
+            return true;
+        });
+        printf("%s\n", result.c_str());
+        const double audio_ms = json_num(result, "audio_ms"), ms = json_num(result, "ms"), first_ms = json_num(result, "first_ms");
+        check(has(result, "\"finish\":\"done\"") && json_text(result, "voice") == name, ("a sentence is said in the voice " + name).c_str());
+        check((long) sound.size() == json_int(result, "samples") && audio_ms > 2500 && audio_ms < 12000, "all of it was handed over, a few seconds of sound");
+        check(pieces >= 3 && first_ms >= 0 && first_ms < ms / 2, "in pieces, the first of them long before the end");
+        check(first < (size_t) rate * 7 / 10, "and the first piece is a short one, so that it comes early");
+        float peak = 0.0f;
+        for (float v : sound) {
+            peak = std::max(peak, std::fabs(v));
+        }
+        check(peak > 0.05f && peak <= 1.5f, "it is sound, not silence");
+        printf("      %.1f s of speech in %.0f ms (%.1f times as fast as it is spoken), first sound after %.0f ms, %ld threads\n",
+               audio_ms / 1000.0, ms, ms > 0 ? audio_ms / ms : 0.0, first_ms, json_int(result, "threads"));
+        const std::vector<float> heard_at = at_rate(sound, rate, voice::STT_SAMPLE_RATE);
+        const std::string        back     = voice::stt_transcribe(heard_at.data(), heard_at.size());
+        const std::string        heard    = lower(json_text(back, "text"));
+        printf("      heard back: %s\n", heard.c_str());
+        check(has(heard, "quick brown fox") && has(heard, "lazy dog") && has(heard, "home"), "and what was said is what is heard back");
+    }
+
+    result = voice::tts_speak("Hello.", "no such voice", nullptr);
+    check(has(result, "\"finish\":\"done\"") && json_text(result, "voice") == "default", "a voice it does not have becomes its own");
+    check(has(voice::tts_speak("  \n ", "", nullptr), "\"error\""), "nothing to say is an error");
+
+    // a long text is cut into sentences by the model's own rules, and can be stopped in the middle
+    std::string long_text;
+    for (int i = 0; i < 12; i++) {
+        long_text += "This is sentence number " + std::to_string(i + 1) + " of a rather long answer. ";
+    }
+    int pieces = 0;
+    result = voice::tts_speak(long_text, "", [&](const float *, size_t) { return ++pieces < 2; });
+    printf("%s\n", result.c_str());
+    check(has(result, "\"finish\":\"cancelled\"") && pieces == 2 && json_num(result, "audio_ms") < 5000, "the listener can say stop");
+    std::atomic<bool> began{false};
+    std::thread       stopper([&] {
+        while (!began.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        voice::tts_cancel();
+    });
+    result = voice::tts_speak(long_text, "", [&](const float *, size_t) {
+        began = true;
+        return true;
+    });
+    stopper.join();
+    check(has(result, "\"finish\":\"cancelled\"") && json_num(result, "audio_ms") < 20000, "and so can another thread");
+    result = voice::tts_speak("And after that it speaks again.", "", nullptr);
+    check(has(result, "\"finish\":\"done\"") && json_num(result, "audio_ms") > 1000, "after a stop it speaks again");
+
+    std::thread deaf([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        voice::stt_cancel();
+    });
+    const std::vector<float> noise = at_rate(std::vector<float>((size_t) voice::STT_SAMPLE_RATE * 25, 0.01f), 1, 1);
+    result = voice::stt_transcribe(noise.data(), noise.size());
+    deaf.join();
+    check(has(result, "\"cancelled\":true") || has(result, "\"text\""), "hearing can be stopped");
+
+    voice::stt_unload();
+    voice::tts_unload();
+    check(!voice::stt_loaded() && !voice::tts_loaded() && has(voice::tts_info(), "\"loaded\":false"), "both unload");
+    return g_failed == 0 ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s [--vocab] FILE.gguf [N_CTX]\n       %s --tools FILE.gguf N_CTX TOOLS.json\n", argv[0], argv[0]);
+        fprintf(stderr, "usage: %s [--vocab] FILE.gguf [N_CTX]\n       %s --tools FILE.gguf N_CTX TOOLS.json\n"
+                        "       %s --voice STT.bin TTS.gguf VOICES.gguf [SAMPLE.wav]\n", argv[0], argv[0], argv[0]);
         return 2;
     }
     disconnect::init("");
+    if (strcmp(argv[1], "--voice") == 0 && argc >= 5) {
+        return voice_checks(argv[2], argv[3], argv[4], argc >= 6 ? argv[5] : nullptr);
+    }
     if (strcmp(argv[1], "--tools") == 0 && argc >= 5) {
         return tools_eval(argv[2], atoi(argv[3]), argv[4]);
     }

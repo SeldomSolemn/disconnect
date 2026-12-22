@@ -81,9 +81,13 @@ def byte_range(header, size):
 
 
 class PhoneModels:
+    SUFFIXES = (".gguf",)  # the files of the folder that are offered
+    ROUTE = "/api/phone-models"  # where the gateway hands them out
+    CACHE = "phone-models.json"  # their hashes, kept in the data folder
+
     def __init__(self, cfg):
-        self.dir = Path(cfg["phone_models_dir"]).expanduser()
-        self.cache_path = Path(cfg["data_dir"]) / "phone-models.json"
+        self.dir = self._folder(cfg)
+        self.cache_path = Path(cfg["data_dir"]) / self.CACHE
         self.lock = threading.Lock()
         self.hashes = {}  # file name -> {"size", "mtime_ns", "sha256"}
         self.hashing = set()  # file names being read by a worker
@@ -96,6 +100,10 @@ class PhoneModels:
             pass
 
     # ---- the folder ------------------------------------------------------------------------
+    @staticmethod
+    def _folder(cfg):
+        return Path(cfg["phone_models_dir"]).expanduser()
+
     def _declared(self):
         """manifest.json as {file name: its entry}, and what is wrong with it, if anything."""
         path = self.dir / "manifest.json"
@@ -137,7 +145,7 @@ class PhoneModels:
         for name in names:
             path = self.dir / name
             # a file of the folder itself: nothing hidden, and no link that leads out of it
-            if name.startswith(".") or not name.lower().endswith(".gguf") or path.is_symlink() or not path.is_file():
+            if name.startswith(".") or not name.lower().endswith(self.SUFFIXES) or path.is_symlink() or not path.is_file():
                 continue
             out.append((name, path))
         return out
@@ -206,13 +214,13 @@ class PhoneModels:
             sha = self._sha256(name, path, stat)
             entry = {
                 "id": ident,
-                "name": row["name"].strip()[:80] if isinstance(row.get("name"), str) and row["name"].strip() else name[:-5],
+                "name": row["name"].strip()[:80] if isinstance(row.get("name"), str) and row["name"].strip() else Path(name).stem,
                 "filename": name,
                 "size_bytes": stat.st_size,
                 # null while the gateway is still reading the file for the first time; ask again in a moment
                 "sha256": sha,
                 "context_default": context if isinstance(context, int) and 256 <= context <= 1_000_000 else CONTEXT_DEFAULT,
-                "download_url": f"/api/phone-models/{ident}/file",
+                "download_url": f"{self.ROUTE}/{ident}/file",
             }
             pinned = row.get("sha256")
             if pinned is not None:

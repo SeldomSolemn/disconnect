@@ -99,6 +99,38 @@ inline core_plan read_cores() {
     return plan_cores(std::vector<long>((size_t) n, 0));
 }
 
+// Where hearing and speaking compute (voice.cpp): how many threads, and the cores they may run on (empty: any).
+struct voice_seat {
+    std::vector<int> cores;
+    int              n_threads = 1;
+};
+
+// wanted: the most threads that are of use. beside_model: the chat model is writing on the fast cores right now.
+//
+// Alone, the voice takes the fast cores, since a person is waiting for it. Beside the model it takes the small
+// ones, which the model leaves idle: on the fast ones each would slow the other down, and speech needs to be no
+// faster than it is spoken. A phone without small cores gets one thread there, wherever there is room.
+inline voice_seat seat_voice(const core_plan & plan, int wanted, bool beside_model) {
+    voice_seat seat;
+    wanted = std::max(1, wanted);
+    if (plan.alike || plan.order.empty()) {
+        const int n = std::max(1, (int) plan.speed.size());
+        seat.n_threads = beside_model ? 1 : std::min(wanted, std::max(1, n / 2));
+        return seat;
+    }
+    const int n_strong = std::min((int) plan.order.size(), std::max(plan.n_strong, plan.n_fast));
+    if (!beside_model) {
+        seat.cores.assign(plan.order.begin(), plan.order.begin() + n_strong);
+    } else {
+        seat.cores.assign(plan.order.begin() + n_strong, plan.order.end());
+        if (seat.cores.empty()) {
+            return seat; // n_threads 1, kept nowhere
+        }
+    }
+    seat.n_threads = std::min(wanted, (int) seat.cores.size());
+    return seat;
+}
+
 // "4-7" for {4, 5, 6, 7}, "0-3,7" for {0, 1, 2, 3, 7}.
 inline std::string core_list(std::vector<int> cores) {
     std::sort(cores.begin(), cores.end());

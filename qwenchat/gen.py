@@ -23,6 +23,11 @@ MAX_SEARCHES = 6  # web searches in one reply
 SQUEEZED_CHARS = 400  # what is kept of an older tool result when a reply's own calls no longer fit
 WRAP_UP = ("[From the app: there is no room left for more tool calls in this reply. "
            "Write your final answer now, from what you found above.]")
+# Goes after a message that was spoken (voice mode), where the model reads it. It is stored with the message
+# (messages.voice), so the same text is sent every time and the model's cache of the conversation stays valid;
+# the system prompt is never changed for it.
+VOICE_NOTE = ("[From the app: this message was spoken, and your reply is read aloud. Answer in a few short, plain "
+              "sentences, as you would say them. No lists, tables, headings or code unless asked for.]")
 THINK_TAGS = re.compile(r"</?think(?:ing)?>")  # tags the model sometimes writes into its answer
 # When a reply with tools begins, this share of the window is kept free for its calls and their results: a
 # conversation closer to the limit gets its notes before the reply starts rather than in the middle of it.
@@ -231,6 +236,11 @@ def clean_answer(text):
     return THINK_TAGS.sub("", text)
 
 
+def with_voice_note(content, spoken):
+    """A user's message as the model reads it: one that was spoken ends with VOICE_NOTE."""
+    return f"{content}\n\n{VOICE_NOTE}" if spoken else content
+
+
 def _squeeze(extras):
     """A reply's own calls cut down to make room: their thinking goes, their results keep only the start."""
     out = []
@@ -317,6 +327,9 @@ class Generation:
         self.in_tool = False  # a call is being carried out right now
         self.steered = False  # a message is to cut in: end the reply at the next point where that loses nothing
         self.halted = False  # the user pressed stop
+        # what stands in the answer, and all that is still added to it, stays the answer: no tool call can
+        # move it to the thinking any more (the "final" event; a client that reads replies aloud waits for it)
+        self.final = False
         self.waited = 0.0  # seconds spent waiting for answers and searches, which is not thinking time
         self.compaction = chat.get("compaction")  # notes in place of the older messages (compact.py)
         self.compacted = False  # in this reply
@@ -338,6 +351,7 @@ class Generation:
                 "started": self.started,
                 "searches": calls_view(self.searches),
                 "asking": self._asking_view(),
+                "final": self.final,
             }
 
     def events_after(self, seq, timeout):
@@ -475,8 +489,10 @@ class Generation:
             if m["role"] == "assistant" and m.get("searches"):
                 groups.append((m["id"], "assistant", with_searches(m["content"], m["searches"])))
             elif m["role"] in ("user", "assistant") and (m["content"].strip() or m.get("attachments")):
-                groups.append((m["id"], m["role"],
-                               [{"role": m["role"], "content": with_attachments(m["content"], m.get("attachments"))}]))
+                text = with_attachments(m["content"], m.get("attachments"))
+                if m["role"] == "user":
+                    text = with_voice_note(text, m.get("voice"))
+                groups.append((m["id"], m["role"], [{"role": m["role"], "content": text}]))
         # calibrate the size estimate with what the server counted last time
         ratio = DEFAULT_CHARS_PER_TOKEN
         for row in reversed(rows):
@@ -542,9 +558,12 @@ class Generation:
                 extras, fits, final = self._room_for_calls(groups, extras, system, tools, ratio, max_out)
             said_from = sum(len(piece) for piece in self.content)
             thought_from = sum(len(piece) for piece in self.reasoning)
+            if final or not tools:
+                self._final()  # no call can follow this round: what it writes is the answer from its first word
             stats, calls = self._round(self._messages(groups) + extras, system, ratio, max_out, tools, fits, final)
             written += stats.get("completion_tokens") or 0
             if final or not tools or not calls or stats.get("finish") == "length":
+                self._final()  # the round ended without a call (or at the length limit): its text is the answer
                 break
             said = self._set_aside(said_from)
             thought = "".join(self.reasoning)[thought_from:].strip()
@@ -565,6 +584,19 @@ class Generation:
         if done:
             stats["tools"] = done
         return stats
+
+    def _final(self):
+        """Tells the clients, once, that the answer as it stands and whatever is added to it is the final one.
+
+        While tools are offered a round's text is provisional: if the round ends in calls, _set_aside() moves
+        it to the thinking. So the event comes at the start of a round that has no tools, and otherwise at
+        the end of the round that made no call. The app's voice mode speaks nothing before it.
+        """
+        with self.cond:
+            if not self.final:
+                self.final = True
+                self.events.append({"t": "final"})
+                self.cond.notify_all()
 
     def _set_aside(self, said_from):
         """What the model wrote along with its tool calls is a step, not the answer: it moves to the thinking
@@ -1133,7 +1165,8 @@ class Generations:
             item = self.store.take_queued(chat_id, queue_id) if chat else None
             if not item:
                 return False
-            self.store.add_message(chat_id, "user", item["content"], attachments=item["attachments"])
+            self.store.add_message(chat_id, "user", item["content"], attachments=item["attachments"],
+                                   voice=item.get("voice"))
             return bool(self.start(chat, allow_search=item["search"] == "allow"))
 
     def steer(self, chat_id):

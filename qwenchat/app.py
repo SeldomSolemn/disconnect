@@ -20,6 +20,7 @@ from . import context as context_mod
 from .gen import Generations, Upstream, calls_view
 from .model import Model
 from .phone import PhoneModels
+from .voice import VoiceFiles
 from .search import Search, SearchError
 from .tools import Tools
 
@@ -68,6 +69,7 @@ class App:
         self.gens = Generations(self.store, self.upstream, cfg, self.tools)
         self.model = Model(cfg, self.upstream)
         self.phone = PhoneModels(cfg)
+        self.voice = VoiceFiles(cfg)
         self.gens.model_gate = self.model.gate
         self.gens.model_effort = self.model.effort
 
@@ -262,7 +264,7 @@ class Handler(BaseHTTPRequestHandler):
         if gen:
             snap = gen.snapshot()
             live = {"message_id": gen.message_id, "seq": snap["seq"], "phase": snap["phase"], "started": snap["started"],
-                    "asking": snap["asking"]}
+                    "asking": snap["asking"], "final": snap["final"]}
             for message in messages:
                 if message["id"] == gen.message_id:
                     message["content"], message["reasoning"] = snap["content"], snap["reasoning"]
@@ -548,6 +550,8 @@ class Handler(BaseHTTPRequestHandler):
         "when": "queue" with a new message      while a reply is being written: send this when it is done
         "when": "steer"                         while a reply is being written: end that reply where it is
                                                 and answer this now (see Generation.steer)
+        "voice": true with a new message        it was spoken, and the reply is read aloud: the model is asked
+                                                for a short answer that can be said (gen.VOICE_NOTE)
         With "when", a chat that is idle takes the message as usual.
         """
         chat = self._chat(chat_id)
@@ -565,7 +569,7 @@ class Handler(BaseHTTPRequestHandler):
             if len(store.list_queue(chat_id)) >= MAX_QUEUED:
                 raise HttpError(409, f"{MAX_QUEUED} messages are already waiting in this chat.")
             store.add_queued(chat_id, content, attachments, "allow" if body.get("search") == "allow" else None,
-                             steer=when == "steer")
+                             steer=when == "steer", voice=body.get("voice") is True)
             if when == "steer":
                 gens.steer(chat_id)
             gens.advance(chat_id)  # the reply may have ended in the meantime
@@ -597,7 +601,7 @@ class Handler(BaseHTTPRequestHandler):
                     # the notes cover messages that are gone now: back to the messages themselves
                     store.set_compaction(chat_id, None)
                     chat = store.get_chat(chat_id)
-            store.add_message(chat_id, "user", content, attachments=attachments)
+            store.add_message(chat_id, "user", content, attachments=attachments, voice=body.get("voice") is True)
             if not chat["title"] and not messages:
                 first_line = " ".join(content.split()) or ", ".join(a["name"] for a in attachments)
                 store.update_chat(chat_id, title=first_line[:60] + ("…" if len(first_line) > 60 else ""))
@@ -767,7 +771,20 @@ class Handler(BaseHTTPRequestHandler):
     def phone_model_file(self, ident):
         """One of those files. A Range header gets that part of it (206), so a download can go on where it broke off;
         If-Range with the ETag of the earlier answer gets the whole file instead when the file has changed."""
-        found = self.app.phone.find(ident)
+        self._send_file(self.app.phone.find(ident))
+
+    @route("GET", "/api/voice-files")
+    def voice_files(self):
+        """The three files the app needs to listen and to speak on the phone, and where to get each (voice.py)."""
+        self._json(200, self.app.voice.list())
+
+    @route("GET", "/api/voice-files/([a-z0-9][a-z0-9._-]{0,79})/file")
+    def voice_file(self, ident):
+        """One of them, when it lies in the voice folder here: handed out like a phone model's file."""
+        self._send_file(self.app.voice.find(ident))
+
+    def _send_file(self, found):
+        """found: (entry, path, stat) from PhoneModels.find(), or None."""
         if found is None:
             raise HttpError(404, "That model file is not on the server any more.")
         entry, path, stat = found
@@ -890,7 +907,8 @@ class Handler(BaseHTTPRequestHandler):
             if chat["compaction"] and replace_from <= chat["compaction"]["upto"]:
                 store.set_compaction(chat_id, None)
         for message in new:
-            message_id = store.add_message(chat_id, message["role"], message["content"], message["status"])
+            message_id = store.add_message(chat_id, message["role"], message["content"], message["status"],
+                                           voice=message.get("voice", False))
             if message["role"] == "assistant":
                 store.save_message(message_id, message["content"], message["reasoning"], message["status"],
                                    message["error"], message["stats"])
@@ -912,7 +930,7 @@ class Handler(BaseHTTPRequestHandler):
         if row["role"] == "user":
             if not content.strip():
                 raise HttpError(400, "A message of the user's is empty.")
-            return {"role": "user", "content": content, "status": "done"}
+            return {"role": "user", "content": content, "status": "done", "voice": row.get("voice") is True}
         reasoning, error, status = row.get("reasoning") or "", row.get("error"), row.get("status") or "done"
         if (not isinstance(reasoning, str) or len(reasoning) > MAX_MESSAGE_CHARS or status not in ("done", "stopped", "error")
                 or not (error is None or isinstance(error, str))):
