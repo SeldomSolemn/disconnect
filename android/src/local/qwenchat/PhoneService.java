@@ -53,13 +53,13 @@ public final class PhoneService extends Service {
 
     /** A reply written on the phone has ended while the app was off the screen. */
     static void replyReady(Context c, String chatId, String title, String status) {
-        String text = "error".equals(status) ? "The reply failed." : "stopped".equals(status) ? "The reply was stopped." : "The reply is ready.";
+        String text = "error".equals(status) ? "The reply failed" : "stopped".equals(status) ? "The reply was stopped" : "The reply is ready";
         tell(c, chatId, title, text);
     }
 
     /** The reply on the phone waits for an answer while the app is off the screen: a question about a tool, or the position. */
     static void asks(Context c, String chatId, String title, boolean question) {
-        tell(c, chatId, title, question ? "The model asks to use a tool. Open the app to answer." : "The reply waits for the phone's position. Open the app.");
+        tell(c, chatId, title, question ? "Asks to use a tool. Open the chat to answer" : "Open the chat to share your location");
     }
 
     private static void tell(Context c, String chatId, String title, String text) {

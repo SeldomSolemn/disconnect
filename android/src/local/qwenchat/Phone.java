@@ -240,7 +240,7 @@ final class Phone {
     String activity() {
         PhoneModels.Transfer t = models.transfer();
         if (t == null && app.voice != null) t = app.voice.files.store.transfer(); // a file of the voice
-        if (reply != null) return waiting() ? "The reply on the phone waits for your answer" : "Writing a reply on the phone…";
+        if (reply != null) return waiting() ? "Waiting for your answer" : "Writing a reply…";
         if (t != null) {
             String share = t.total > 0 ? " · " + Math.min(100, Math.round(100.0 * t.done / t.total)) + "%" : "";
             return ("checking".equals(t.phase) ? "Checking " : "copying".equals(t.phase) ? "Copying " : "Downloading ") + t.name + share;

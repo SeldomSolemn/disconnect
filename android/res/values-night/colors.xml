@@ -15,7 +15,7 @@
     <color name="code_bg">#15171B</color>
     <color name="hl_key">#C9A5F7</color>
     <color name="hl_str">#A5D6A0</color>
-    <color name="hl_com">#6F7785</color>
+    <color name="hl_com">#8A92A0</color>
     <color name="hl_num">#F0B072</color>
     <color name="hl_fn">#8CC4FF</color>
     <color name="hl_type">#7FD6C8</color>

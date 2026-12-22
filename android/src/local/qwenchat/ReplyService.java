@@ -107,8 +107,8 @@ public final class ReplyService extends Service {
             if ("ask".equals(state) || "need".equals(state)) {
                 // the reply waits for an answer that only the open app can give: say so and stop watching
                 String kind = event.optString("kind", "web");
-                String text = "need".equals(state) ? "Waits for the phone's location: open the chat"
-                        : "location".equals(kind) ? "Asks where you are"
+                String text = "need".equals(state) ? "Open the chat to share your location"
+                        : "location".equals(kind) ? "Asks for your location"
                         : "web".equals(kind) ? "Asks to search the web: " + event.optString("q")
                         : "code".equals(kind) ? "Asks to run " + event.optString("label") + ": " + event.optString("q")
                         : "Asks to use " + event.optString("label");
@@ -123,7 +123,7 @@ public final class ReplyService extends Service {
                 return true;
             }
             String status = event.optString("status", "done");
-            String text = "error".equals(status) ? "The reply failed." : "stopped".equals(status) ? "The reply was stopped." : "The reply is ready.";
+            String text = "error".equals(status) ? "The reply failed" : "stopped".equals(status) ? "The reply was stopped" : "The reply is ready";
             getSystemService(NotificationManager.class).notify(ID_READY, notice(READY, chatId, title, text, false));
             finish();
             return true;

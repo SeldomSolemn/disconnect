@@ -16,31 +16,61 @@ final class Commands {
 
     /** name, what it does, "arg" when tapping it should wait for more typing. */
     private static final String[][] BUILT_IN = {
-            {"new", "Start a new chat", ""},
-            {"model", "Start, switch or stop the model", "arg"},
-            {"think", "Set how hard the model thinks", "arg"},
-            {"web", "Let the model search the web in this chat", "arg"},
-            {"tools", "Choose what the model may use in this chat", ""},
-            {"skill", "Send a skill's instructions along with your message", "arg"},
-            {"context", "See what fills the model's context window", ""},
-            {"compact", "Make room: put earlier messages in notes", ""},
-            {"instructions", "Set instructions for this chat", "arg"},
-            {"redo", "Write the last reply again", ""},
-            {"stop", "Stop the reply being written", ""},
-            {"prompts", "Add or change your saved prompts", ""},
-            {"voice", "Talk to the model and hear its answer: files and settings", ""},
+            {"new", "New chat", ""},
+            {"model", "Switch or stop the model", "arg"},
+            {"think", "Thinking level", "arg"},
+            {"web", "Web search", "arg"},
+            {"tools", "Tools", ""},
+            {"skill", "Use a skill", "arg"},
+            {"instructions", "Instructions for this chat", "arg"},
+            {"context", "What fills the context", ""},
+            {"compact", "Shorten the chat with notes", ""},
+            {"redo", "Redo the last reply", ""},
+            {"stop", "Stop the reply", ""},
+            {"prompts", "Saved prompts", ""},
+            {"voice", "Voice", ""},
     };
+    private static final int[] ICONS = {R.drawable.ic_new, R.drawable.ic_desktop, R.drawable.ic_think, R.drawable.ic_globe, R.drawable.ic_tools,
+            R.drawable.ic_skill, R.drawable.ic_edit, R.drawable.ic_gauge, R.drawable.ic_note, R.drawable.ic_redo, R.drawable.ic_stop, R.drawable.ic_message, R.drawable.ic_mic};
     private static final int MOST = 60; // the list scrolls
 
-    /** One line offered under the message box. */
+    /** One row of the list: the command it stands for, what it does in plain words, and more about it when that is not enough. */
     static final class Item {
-        final String title, hint;
+        final String command, title, hint;
+        final int icon;
+        final boolean on; // the value that holds now
         final Runnable run;
 
-        Item(String title, String hint, Runnable run) {
+        Item(String command, int icon, String title, String hint, boolean on, Runnable run) {
+            this.command = command;
+            this.icon = icon;
             this.title = title;
             this.hint = hint;
+            this.on = on;
             this.run = run;
+        }
+    }
+
+    /** What the rows are values of, while the second part of a command is typed. */
+    static String heading(String stage) {
+        switch (stage) {
+            case "arg:model": return "Switch to";
+            case "arg:think": return "Thinking level";
+            case "arg:web": return "Web search in this chat";
+            case "arg:skill": return "Skill for your next message";
+            default: return "";
+        }
+    }
+
+    /** Whether a command can do anything now. One that cannot is not offered; typed out, it says why. */
+    private static boolean useful(MainActivity a, String name) {
+        switch (name) {
+            case "stop": return a.writing();
+            case "redo": return !a.messages.isEmpty() && !a.writing();
+            case "context": case "compact": return !a.messages.isEmpty();
+            case "web": return a.webAvailable && !a.toPhone();
+            case "skill": return !a.skills().isEmpty() && !a.toPhone();
+            default: return true;
         }
     }
 
@@ -76,17 +106,20 @@ final class Commands {
             JSONArray prompts = a.prompts;
             // names that start with what was typed come first, then those that have it further in
             for (int pass = 0; pass < (typed.isEmpty() ? 1 : 2); pass++) {
-                for (String[] command : BUILT_IN) {
-                    if (pass == 0 ? !command[0].startsWith(typed) : command[0].startsWith(typed) || !command[0].contains(typed)) continue;
+                for (int i = 0; i < BUILT_IN.length; i++) {
+                    String[] command = BUILT_IN[i];
+                    boolean inside = command[0].contains(typed) || command[1].toLowerCase(Locale.ROOT).contains(typed);
+                    if (pass == 0 ? !command[0].startsWith(typed) : command[0].startsWith(typed) || !inside) continue;
+                    if (!useful(a, command[0])) continue;
                     String line = "/" + command[0];
-                    out.add(new Item(line, command[1], command[2].isEmpty() ? () -> run(a, line) : () -> a.setInput(line + " ")));
+                    out.add(new Item(line, ICONS[i], command[1], null, false, command[2].isEmpty() ? () -> run(a, line) : () -> a.setInput(line + " ")));
                 }
                 for (int i = 0; i < prompts.length() && out.size() < MOST; i++) {
                     JSONObject p = prompts.optJSONObject(i);
                     String name = p == null ? "" : p.optString("name").toLowerCase(Locale.ROOT);
                     if (p == null || (pass == 0 ? !name.startsWith(typed) : name.startsWith(typed) || !name.contains(typed))) continue;
                     String value = p.optString("text");
-                    out.add(new Item("/" + p.optString("name"), firstLine(value), () -> a.setInput(value)));
+                    out.add(new Item("/" + p.optString("name"), R.drawable.ic_message, firstLine(value), "Saved prompt", false, () -> a.setInput(value)));
                 }
             }
             return out;
@@ -96,6 +129,7 @@ final class Commands {
         if (arg.indexOf(' ') >= 0) return out;
         if ("model".equals(name)) {
             JSONArray models = a.models();
+            boolean ready = "ready".equals(a.state());
             for (int i = 0; models != null && i < models.length(); i++) {
                 JSONObject m = models.optJSONObject(i);
                 if (m == null) continue;
@@ -103,7 +137,7 @@ final class Commands {
                 if (id.toLowerCase(Locale.ROOT).startsWith(arg) || label.toLowerCase(Locale.ROOT).startsWith(arg)) {
                     // it starts in its usual mode: that mode's graphics memory is what choosing it takes
                     String usual = Api.str(m, "default_mode");
-                    out.add(new Item("/model " + id, with("Switch to " + label, Sheets.needs(m, usual == null ? "" : usual)),
+                    out.add(new Item("/model " + id, 0, label, Sheets.cost(Sheets.needs(m, usual == null ? "" : usual)), ready && id.equals(Api.str(a.status, "model")),
                             () -> run(a, "/model " + id)));
                 }
             }
@@ -113,37 +147,40 @@ final class Commands {
                 JSONObject model = modeOwner(a, mode);
                 // said with the model the mode belongs to, when there are several models
                 String owner = model == null || a.models() == null ? null : model.optString("label", model.optString("id"));
-                String what = owner == null ? info : owner + " in " + mode + " mode" + (info.isEmpty() ? "" : ": " + info);
-                if (mode.startsWith(arg)) out.add(new Item("/model " + mode, with(what, Sheets.needs(model, mode)), () -> run(a, "/model " + mode)));
+                String what = (owner == null ? "" : owner + ", ") + mode;
+                boolean on = ready && mode.equals(Api.str(a.status, "mode")) && (owner == null || model.optString("id").equals(Api.str(a.status, "model")));
+                if (mode.startsWith(arg)) out.add(new Item("/model " + mode, 0, Sheets.capital(what), with(info, Sheets.needs(model, mode)), on, () -> run(a, "/model " + mode)));
             }
-            if ("off".startsWith(arg)) out.add(new Item("/model off", "Stop the model", () -> run(a, "/model off")));
+            if ("off".startsWith(arg) && !"down".equals(a.state())) out.add(new Item("/model off", 0, "Stop the model", null, false, () -> run(a, "/model off")));
         } else if ("think".equals(name)) {
             for (String value : a.effortValues()) {
                 String word = value.isEmpty() ? "default" : "none".equals(value) ? "off" : value;
                 if (word.startsWith(arg)) {
-                    out.add(new Item("/think " + word, MainActivity.effortLabel(value), () -> run(a, "/think " + word)));
+                    out.add(new Item("/think " + word, 0, MainActivity.effortLabel(value), null, value.equals(a.currentEffort()), () -> run(a, "/think " + word)));
                 }
             }
         } else if ("web".equals(name)) {
             String now = a.currentWeb();
             String[][] choices = {
-                    {"ask", "The model asks you before each search"},
-                    {"on", "The model searches without asking; its search terms go to " + a.webServiceName()},
-                    {"off", "No web search in this chat"},
+                    {"ask", "Ask first", "You approve each search"},
+                    {"on", "Allow", "Search words go to " + a.webServiceName()},
+                    {"off", "Off", null},
             };
             for (String[] choice : choices) {
                 if (!choice[0].startsWith(arg)) continue;
                 boolean current = MainActivity.webLabel(now).equals(choice[0]);
-                out.add(new Item("/web " + choice[0], choice[1] + (current ? " (now)" : ""), () -> run(a, "/web " + choice[0])));
+                out.add(new Item("/web " + choice[0], 0, choice[1], choice[2], current, () -> run(a, "/web " + choice[0])));
             }
         } else if ("skill".equals(name)) {
             for (String[] skill : a.skills()) {
-                if (skill[0].startsWith(arg)) out.add(new Item("/skill " + skill[0], skill[1], () -> run(a, "/skill " + skill[0])));
+                if (skill[0].startsWith(arg)) out.add(new Item("/skill " + skill[0], 0, skill[0], skill[1], false, () -> run(a, "/skill " + skill[0])));
             }
-            if (out.isEmpty() && a.skills().isEmpty()) out.add(new Item("/skill", "There are no skills on the server", null));
+            if (out.isEmpty() && a.skills().isEmpty()) out.add(new Item("/skill", 0, "No skills on the server", null, false, null));
         } else if ("instructions".equals(name) && arg.isEmpty()) {
-            out.add(new Item("/instructions …", "Type what the model should keep to in this chat, then send", null));
-            out.add(new Item("/instructions clear", "Go back to the general instructions", () -> run(a, "/instructions clear")));
+            out.add(new Item("/instructions …", 0, "Type the instructions, then send", null, false, null));
+            if (a.chat != null && Api.str(a.chat, "system_prompt") != null) {
+                out.add(new Item("/instructions clear", 0, "Remove this chat's instructions", null, false, () -> run(a, "/instructions clear")));
+            }
         }
         return out;
     }

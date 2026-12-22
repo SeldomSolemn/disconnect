@@ -1,7 +1,7 @@
 package local.qwenchat;
 
 import android.app.Dialog;
-import android.graphics.Typeface;
+import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -10,19 +10,15 @@ import org.json.JSONObject;
 import java.util.List;
 import java.util.Locale;
 
-/** The voice sheet: voice files, controls, voice picker, and last-turn timings. */
+/** The voice sheet: the microphone and hands-free switches, whose voice it is, and the files they need. */
 final class VoiceSheet {
     private VoiceSheet() {}
 
-    private static LinearLayout.LayoutParams gap(MainActivity a, int topDp) {
-        return Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), 0, Ui.dp(a, topDp), 0, 0);
-    }
-
-    private static TextView section(MainActivity a, String name) {
-        TextView t = Ui.text(a, name, 15.5f, R.color.text);
-        t.setTypeface(Typeface.DEFAULT_BOLD);
-        t.setPadding(0, Ui.dp(a, 18), 0, 0);
-        return t;
+    /** What is drawn now: a download's progress changes one line, and only something else makes the rows again. */
+    private static final class Shown {
+        String signature = "";
+        TextView progress;
+        LinearLayout bar;
     }
 
     static void show(MainActivity a) {
@@ -30,12 +26,13 @@ final class VoiceSheet {
         Dialog dialog = Sheets.dialog(box);
         Voice voice = a.app.voice;
         if (!voice.possible()) {
-            box.addView(Ui.text(a, LocalLlama.problem(), 14, R.color.muted), gap(a, 6));
+            box.addView(Ui.text(a, LocalLlama.problem(), 15, R.color.muted), Rows.gap(a, 4));
             dialog.show();
             return;
         }
         LinearLayout body = Ui.column(a);
-        box.addView(body, Ui.lp(Ui.MATCH, Ui.WRAP));
+        body.setTag(new Shown());
+        box.addView(body, Rows.gap(a, 0));
         Runnable paint = () -> paint(a, body);
         a.voiceSheet = paint;
         dialog.setOnDismissListener(d -> {
@@ -51,20 +48,9 @@ final class VoiceSheet {
         return String.format(Locale.US, "%.1f s", ms / 1000.0);
     }
 
-    private static void pickVoice(MainActivity a, List<String> voices, String active) {
-        LinearLayout box = Sheets.sheet(a, "Choose voice");
-        Dialog picker = Sheets.dialog(box);
-        for (int i = 0; i < voices.size(); i++) {
-            String name = voices.get(i);
-            TextView item = Ui.button(a, name, name.equals(active) ? Ui.PRIMARY : Ui.PLAIN);
-            item.setOnClickListener(v -> {
-                a.prefs.setVoiceName(name);
-                picker.dismiss();
-                a.voiceChanged();
-            });
-            box.addView(item, gap(a, i == 0 ? 10 : 8));
-        }
-        picker.show();
+    private static String progress(PhoneModels.Transfer t) {
+        return ("checking".equals(t.phase) ? "Checking " : "Downloading ") + t.name
+                + (t.total > 0 ? " · " + Math.min(100, Math.round(100.0 * t.done / t.total)) + "%" : "");
     }
 
     private static void paint(MainActivity a, LinearLayout body) {
@@ -72,94 +58,94 @@ final class VoiceSheet {
         VoiceFiles files = voice.files;
         PhoneModels store = files.store;
         PhoneModels.Transfer transfer = store.transfer();
+        List<PhoneModels.Entry> missing = files.missing(false), newer = files.missing(true);
+        List<String> voices = voice.voices();
+        String chosen = a.prefs.voiceName(), active = voices.isEmpty() || voices.contains(chosen) ? chosen : voices.get(0);
+        JSONObject times = voice.times();
+        long size = 0;
+        for (String role : VoiceFiles.ROLES) if (files.have(role) != null) size += files.have(role).size;
+
+        Shown shown = (Shown) body.getTag();
+        String signature = (transfer == null ? "" : transfer.id + transfer.phase) + "|" + missing.size() + "|" + newer.size() + "|" + size + "|" + store.problem
+                + "|" + voices + active + "|" + a.prefs.voiceButton() + a.prefs.handsFree() + "|" + times;
+        if (signature.equals(shown.signature)) {
+            if (transfer != null && shown.progress != null) {
+                shown.progress.setText(progress(transfer));
+                shown.bar.removeAllViews();
+                if (transfer.total > 0) shown.bar.addView(Ui.bar(a, transfer.done / (float) transfer.total), Ui.lp(Ui.MATCH, Ui.WRAP));
+            }
+            return;
+        }
+        shown.signature = signature;
+        shown.progress = null;
         body.removeAllViews();
 
-        body.addView(section(a, "Files"));
-        List<PhoneModels.Entry> missing = files.missing(false), newer = files.missing(true);
-        StringBuilder have = new StringBuilder();
-        for (String role : VoiceFiles.ROLES) {
-            PhoneModels.Entry e = files.have(role);
-            if (e != null) have.append(have.length() == 0 ? "" : "\n").append(VoiceFiles.label(role)).append(" · ").append(Ui.bytes(e.size));
-        }
-        if (have.length() > 0) body.addView(Ui.text(a, have.toString(), 14, R.color.text), gap(a, 6));
+        // nothing works without the files, so getting them comes first
         if (transfer != null) {
-            String share = transfer.total > 0 ? " · " + Math.min(100, Math.round(100.0 * transfer.done / transfer.total)) + "%" : "";
-            body.addView(Ui.text(a, ("checking".equals(transfer.phase) ? "Checking " : "Downloading ") + transfer.name + share, 14, R.color.text), gap(a, 8));
-            if (transfer.total > 0) body.addView(Ui.bar(a, transfer.done / (float) transfer.total), gap(a, 6));
-            TextView stop = Ui.button(a, "Stop", Ui.PLAIN);
+            LinearLayout row = Ui.row(a);
+            shown.progress = Ui.text(a, progress(transfer), 15, R.color.text);
+            row.addView(shown.progress, Ui.lp(0, Ui.WRAP, 1));
+            TextView stop = Ui.small(a, "Pause", Ui.PLAIN);
             stop.setOnClickListener(v -> files.stop());
-            body.addView(stop, gap(a, 10));
-        } else if (!missing.isEmpty()) {
-            TextView get = Ui.button(a, "Download voice files (" + Ui.bytes(VoiceFiles.bytes(missing)) + ")", Ui.PRIMARY);
+            row.addView(stop);
+            body.addView(row, Rows.gap(a, 0));
+            shown.bar = Ui.column(a);
+            if (transfer.total > 0) shown.bar.addView(Ui.bar(a, transfer.done / (float) transfer.total), Ui.lp(Ui.MATCH, Ui.WRAP));
+            body.addView(shown.bar, Rows.gap(a, 4));
+        } else if (!missing.isEmpty() || !newer.isEmpty()) {
+            boolean first = !missing.isEmpty();
+            if (first) body.addView(Ui.text(a, "Talk to the model and hear its answer. Both happen on this phone.", 15, R.color.muted), Rows.gap(a, 0));
+            TextView get = Ui.button(a, (first ? "Download voice files (" : "Update voice files (") + Ui.bytes(VoiceFiles.bytes(first ? missing : newer)) + ")", Ui.PRIMARY);
             get.setOnClickListener(v -> {
                 a.notificationsWanted(); // the download goes on when the app leaves the screen, with a notice
-                files.fetch(false);
+                files.fetch(!first);
             });
-            body.addView(get, gap(a, 10));
-        } else if (!newer.isEmpty()) {
-            TextView get = Ui.button(a, "Update voice files (" + Ui.bytes(VoiceFiles.bytes(newer)) + ")", Ui.PRIMARY);
-            get.setOnClickListener(v -> {
-                a.notificationsWanted();
-                files.fetch(true);
-            });
-            body.addView(get, gap(a, 10));
+            body.addView(get, Rows.gap(a, 12));
         }
-        if (store.problem != null) body.addView(Ui.text(a, store.problem, 14, R.color.danger), gap(a, 8));
-        if (have.length() > 0 && transfer == null) {
-            TextView delete = Ui.button(a, "Delete voice files", Ui.DANGER);
-            delete.setOnClickListener(v -> {
-                voice.quiet();
-                files.delete();
+        if (store.problem != null) body.addView(Ui.text(a, store.problem, 14, R.color.danger), Rows.gap(a, 8));
+
+        LinearLayout controls = Rows.card(a);
+        Rows.add(controls, Rows.toggle(a, R.drawable.ic_mic, "Microphone button", a.prefs.voiceButton() ? null : "Type /voice to come back here", a.prefs.voiceButton(), on -> {
+            a.prefs.setVoiceButton(on);
+            if (!on) voice.quiet();
+            a.voiceChanged();
+        }));
+        Rows.add(controls, Rows.toggle(a, R.drawable.ic_redo, "Hands-free", "Listens again after each answer", a.prefs.handsFree(), on -> {
+            a.prefs.setHandsFree(on);
+            a.voiceChanged();
+        }));
+        if (voices.size() > 1) {
+            LinearLayout[] who = new LinearLayout[1];
+            who[0] = Rows.choice(a, R.drawable.ic_person, "Voice", null, active, true, () -> {
+                Menu menu = new Menu(a);
+                for (String name : voices) menu.pick(name, null, name.equals(active), () -> {
+                    a.prefs.setVoiceName(name);
+                    a.voiceChanged();
+                });
+                menu.show(who[0], true);
             });
-            body.addView(delete, gap(a, 8));
+            Rows.add(controls, who[0]);
+        }
+        body.addView(controls, Rows.gap(a, body.getChildCount() == 0 ? 0 : 18));
+
+        if (size > 0 && transfer == null) {
+            LinearLayout card = Rows.card(a);
+            Rows.add(card, Rows.action(a, R.drawable.ic_delete, "Delete voice files", "Frees " + Ui.bytes(size), true,
+                    () -> a.confirm("Delete the voice files?", "Voice stops working until you download them again.", "Delete", true, () -> {
+                        voice.quiet();
+                        files.delete();
+                    })));
+            body.addView(card, Rows.gap(a, 14));
         }
 
-        body.addView(section(a, "Controls"));
-        TextView button = Ui.button(a, "", Ui.PLAIN), hands = Ui.button(a, "", Ui.PLAIN), who = Ui.button(a, "", Ui.PLAIN);
-        List<String> voices = voice.voices();
-        String chosen = a.prefs.voiceName();
-        String active = voices.isEmpty() || voices.contains(chosen) ? chosen : voices.get(0);
-        button.setText(a.prefs.voiceButton() ? "Mic button: on" : "Mic button: off");
-        hands.setText(a.prefs.handsFree() ? "Hands-free: on" : "Hands-free: off");
-        who.setText("Voice: " + active + (voices.size() > 1 ? "  ▾" : ""));
-        button.setOnClickListener(v -> {
-            a.prefs.setVoiceButton(!a.prefs.voiceButton());
-            if (!a.prefs.voiceButton()) voice.quiet();
-            a.voiceChanged();
-        });
-        hands.setOnClickListener(v -> {
-            a.prefs.setHandsFree(!a.prefs.handsFree());
-            a.voiceChanged();
-        });
-        who.setOnClickListener(v -> {
-            if (voices.size() < 2) return;
-            pickVoice(a, voices, active);
-        });
-        body.addView(button, gap(a, 10));
-        body.addView(hands, gap(a, 8));
-        body.addView(who, gap(a, 8));
-        if (!a.prefs.voiceButton()) body.addView(Ui.text(a, "/voice reopens this menu.", 13.5f, R.color.muted), gap(a, 6));
-
-        JSONObject times = voice.times();
-        if (times.length() > 0) {
-            StringBuilder said = new StringBuilder();
-            if (times.has("heard_ms")) {
-                said.append("Heard: ").append(seconds(times.optLong("heard_audio_ms"))).append(" in ").append(seconds(times.optLong("heard_ms")));
-            }
-            if (times.has("first_sound_ms")) {
-                String used = times.optString("voice");
-                said.append(said.length() == 0 ? "" : "\n")
-                        .append(used.isEmpty() ? "Voice: " : "Voice (" + used + "): ")
-                        .append(seconds(times.optLong("first_sound_ms"))).append(" first audio");
-            }
-            if (times.has("to_first_sound_ms")) {
-                said.append(said.length() == 0 ? "" : "\n")
-                        .append("Total to audio: ").append(seconds(times.optLong("to_first_sound_ms")));
-            }
-            if (said.length() > 0) {
-                body.addView(section(a, "Last turn"));
-                body.addView(Ui.text(a, said.toString(), 14, R.color.muted), gap(a, 6));
-            }
+        StringBuilder said = new StringBuilder();
+        if (times.has("heard_ms")) said.append("heard in ").append(seconds(times.optLong("heard_ms")));
+        if (times.has("to_first_sound_ms")) said.append(said.length() == 0 ? "" : ", ").append("answered aloud after ").append(seconds(times.optLong("to_first_sound_ms")));
+        else if (times.has("first_sound_ms")) said.append(said.length() == 0 ? "" : ", ").append("first sound after ").append(seconds(times.optLong("first_sound_ms")));
+        if (said.length() > 0) {
+            TextView last = Ui.text(a, "Last time: " + said, 13, R.color.muted);
+            last.setPadding(Ui.dp(a, 4), 0, Ui.dp(a, 4), 0);
+            body.addView(last, Rows.gap(a, 12));
         }
     }
 }

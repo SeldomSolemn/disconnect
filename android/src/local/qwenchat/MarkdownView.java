@@ -82,13 +82,36 @@ final class MarkdownView extends LinearLayout {
         setOrientation(VERTICAL);
     }
 
+    /** Leaves out the first lines of a table until they are one: before that they are a row of bare | signs. */
+    static String withoutTableStart(String text) {
+        int last = text.lastIndexOf('\n') + 1;
+        if (!text.startsWith("|", last)) return text;
+        int before = last == 0 ? 0 : text.lastIndexOf('\n', last - 2) + 1;
+        int start = last;
+        if (last > 0 && text.startsWith("|", before)) {
+            int earlier = before == 0 ? 0 : text.lastIndexOf('\n', before - 2) + 1;
+            if (before > 0 && text.startsWith("|", earlier)) return text; // the table is there and grows
+            if (bars(text.substring(last)) >= bars(text.substring(before, last))) return text;
+            start = before;
+        }
+        int fences = 0;
+        for (String line : text.substring(0, start).split("\n")) if (line.trim().startsWith("```")) fences++;
+        return fences % 2 == 1 ? text : text.substring(0, start);
+    }
+
+    private static int bars(String line) {
+        int n = 0;
+        for (int i = 0; i < line.length(); i++) if (line.charAt(i) == '|') n++;
+        return n;
+    }
+
     void setMarkdown(String original, boolean complete) {
         Node doc;
         // formulas are taken out before Markdown is read, so that their _ * and \ are left alone
         List<String> found = new ArrayList<>();
         String text = original;
         try {
-            text = Tex.extract(original, found);
+            text = Tex.extract(complete ? original : withoutTableStart(original), found);
             doc = PARSER.parse(text);
             formulas = found;
         } catch (RuntimeException e) {
@@ -272,29 +295,26 @@ final class MarkdownView extends LinearLayout {
         Context c = getContext();
         LinearLayout box = Ui.column(c);
         box.setTag("code:" + lang);
-        box.setBackground(Ui.round(c, Ui.color(c, R.color.code_bg), 11, Ui.color(c, R.color.border)));
+        box.setBackground(Ui.round(c, Ui.color(c, R.color.code_bg), 14, Ui.color(c, R.color.border)));
         box.setClipToOutline(true);
         LinearLayout head = Ui.row(c);
-        head.setPadding(Ui.dp(c, 12), 0, Ui.dp(c, 2), 0);
-        TextView label = Ui.text(c, lang.isEmpty() ? "text" : lang, 12, R.color.muted);
+        head.setPadding(Ui.dp(c, 14), 0, 0, 0);
+        TextView label = Ui.text(c, lang.isEmpty() ? "Text" : Sheets.capital(lang), 13, R.color.muted);
+        Ui.medium(label);
         head.addView(label, new LayoutParams(0, Ui.WRAP, 1));
-        TextView copy = Ui.action(c, "Copy");
-        copy.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        android.widget.ImageView copy = Ui.quietIcon(c, R.drawable.ic_copy, "Copy code");
         copy.setOnClickListener(v -> {
             TextView now = box.findViewWithTag("body");
             Ui.copy(c, now == null ? code : now.getText().toString());
         });
         head.addView(copy);
         box.addView(head, new LayoutParams(Ui.MATCH, Ui.WRAP));
-        View line = new View(c);
-        line.setBackgroundColor(Ui.color(c, R.color.border));
-        box.addView(line, new LayoutParams(Ui.MATCH, Math.max(1, Ui.dp(c, 1))));
         HorizontalScrollView scroll = new HorizontalScrollView(c);
         scroll.setHorizontalScrollBarEnabled(false);
         TextView body = Ui.text(c, settled ? Highlighter.highlight(c, code, lang) : code, 13, R.color.text);
         body.setTypeface(Typeface.MONOSPACE);
         body.setLineSpacing(0, 1.3f);
-        body.setPadding(Ui.dp(c, 12), Ui.dp(c, 10), Ui.dp(c, 12), Ui.dp(c, 10));
+        body.setPadding(Ui.dp(c, 14), 0, Ui.dp(c, 14), Ui.dp(c, 14));
         body.setHorizontallyScrolling(true);
         body.setTag("body");
         if (settled) body.setTextIsSelectable(true);

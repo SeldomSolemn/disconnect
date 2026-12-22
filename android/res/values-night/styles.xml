@@ -15,13 +15,14 @@
         <item name="android:windowOptOutEdgeToEdgeEnforcement">true</item>
     </style>
     <style name="Sheet" parent="android:Theme.Material.Dialog">
-        <item name="android:windowBackground">@drawable/sheet_bg</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimAmount">0.45</item>
         <item name="android:windowNoTitle">true</item>
         <item name="android:colorAccent">@color/accent</item>
         <item name="android:textColorPrimary">@color/text</item>
         <item name="android:textColorSecondary">@color/muted</item>
         <item name="android:textColorHint">@color/muted</item>
-        <item name="android:windowAnimationStyle">@android:style/Animation.InputMethod</item>
+        <item name="android:windowAnimationStyle">@style/SheetMotion</item>
     </style>
     <style name="Assist" parent="android:Theme.Material.NoActionBar">
         <item name="android:windowIsTranslucent">true</item>
@@ -37,5 +38,43 @@
         <item name="android:textColorHint">@color/muted</item>
         <item name="android:windowAnimationStyle">@null</item>
         <item name="android:windowOptOutEdgeToEdgeEnforcement">true</item>
+    </style>
+    <!-- a short question in the middle of the screen -->
+    <style name="Ask" parent="android:Theme.Material.Dialog">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowMinWidthMinor">0%</item>
+        <item name="android:windowMinWidthMajor">0%</item>
+        <item name="android:backgroundDimAmount">0.45</item>
+        <item name="android:windowAnimationStyle">@style/PopMotion</item>
+    </style>
+    <!-- the accent of each theme, for what Android draws itself: the cursor, handles, switches (Theme.java) -->
+    <style name="AccentIndigo">
+        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:colorControlActivated">@color/accent</item>
+    </style>
+    <style name="AccentWallpaper">
+        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:colorControlActivated">@color/accent</item>
+    </style>
+    <style name="AccentMono">
+        <item name="android:colorAccent">#F2F2F2</item>
+        <item name="android:colorControlActivated">#F2F2F2</item>
+    </style>
+    <style name="AccentOcean">
+        <item name="android:colorAccent">#6CC7F2</item>
+        <item name="android:colorControlActivated">#6CC7F2</item>
+    </style>
+    <style name="AccentForest">
+        <item name="android:colorAccent">#8FD39A</item>
+        <item name="android:colorControlActivated">#8FD39A</item>
+    </style>
+    <style name="AccentEmber">
+        <item name="android:colorAccent">#FFA36C</item>
+        <item name="android:colorControlActivated">#FFA36C</item>
+    </style>
+    <style name="AccentOrchid">
+        <item name="android:colorAccent">#E0A3F0</item>
+        <item name="android:colorControlActivated">#E0A3F0</item>
     </style>
 </resources>

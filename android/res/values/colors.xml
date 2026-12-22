@@ -16,7 +16,7 @@
     <color name="scrim">#80000000</color>
     <color name="hl_key">#7A3FC4</color>
     <color name="hl_str">#2A7A2A</color>
-    <color name="hl_com">#7C8491</color>
+    <color name="hl_com">#666E7B</color>
     <color name="hl_num">#A85A00</color>
     <color name="hl_fn">#1C62B8</color>
     <color name="hl_type">#0F7A6C</color>

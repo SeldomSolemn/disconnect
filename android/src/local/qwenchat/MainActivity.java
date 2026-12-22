@@ -2,13 +2,11 @@ package local.qwenchat;
 
 import android.Manifest;
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
-import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -26,13 +24,16 @@ import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.PopupMenu;
+import android.widget.HorizontalScrollView;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
@@ -84,7 +85,7 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
     static class ChatScroll extends ScrollView {
         private final int slop; // how far from the end still counts as at the end, and how far a drag must go to leave it
         private boolean following = true, touching, coasting, wheel, behind;
-        private int downY;
+        private int downY, tall;
         /** Run when following starts or stops: the button that goes to the newest message shows and hides with it. */
         Runnable changed;
 
@@ -126,14 +127,57 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
          * A finger on the screen or a scroll that is still running is never interrupted: this is done when it is over.
          */
         void settle() {
+            settle(false);
+        }
+
+        /**
+         * {@code glide}: the reply grew by a little. The view then moves after the end in small steps, one a frame, so
+         * that the lines rise evenly although new text comes in pieces. A long way is taken at once.
+         */
+        private void settle(boolean glide) {
             if (!following) return;
             if (touching || coasting) {
                 behind = true;
                 return;
             }
             behind = false;
-            int end = end();
-            if (getScrollY() != end) scrollTo(0, end);
+            int end = end(), far = end - getScrollY();
+            if (glide && far > 0 && far < getHeight() && Motion.on()) {
+                if (!gliding) {
+                    gliding = true;
+                    glidedAt = SystemClock.uptimeMillis();
+                    postOnAnimation(step);
+                }
+                return;
+            }
+            gliding = false;
+            if (far != 0) scrollTo(0, end);
+        }
+
+        private boolean gliding;
+        private long glidedAt;
+        private final Runnable step = new Runnable() {
+            @Override
+            public void run() {
+                if (!gliding) return;
+                int far = end() - getScrollY();
+                if (!following || touching || coasting || far <= 0) {
+                    gliding = false;
+                    if (far != 0) settle(false);
+                    return;
+                }
+                long now = SystemClock.uptimeMillis();
+                double share = 1 - Math.exp(-Math.min(64, Math.max(1, now - glidedAt)) / 85.0); // the same speed at 60 and at 120 frames a second
+                glidedAt = now;
+                scrollTo(0, getScrollY() + Math.max(1, (int) Math.round(far * share)));
+                postOnAnimation(this);
+            }
+        };
+
+        /** Something in the conversation is opened or closed by hand: what the reader looks at stays where it is. */
+        void stay() {
+            gliding = false;
+            set(false); // a view that is at its end after that follows again (onLayout)
         }
 
         /** Follow the end again and go there: at once, or ({@code glide}) in a short scroll. */
@@ -208,7 +252,9 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
         protected void onLayout(boolean moved, int l, int t, int r, int b) {
             super.onLayout(moved, l, t, r, b);
             // the conversation grew, or the keyboard took or gave back room
-            if (following) settle();
+            boolean resized = b - t != tall;
+            tall = b - t;
+            if (following) settle(!resized);
             else if (!touching && !coasting && getScrollY() >= end()) post(() -> { if (getScrollY() >= end()) set(true); });
         }
     }
@@ -266,7 +312,6 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
     /** What the model is told of the phone's position, in every chat: "place" (nearest town, time zone) or "exact". */
     String locationDetail = "place";
     private JSONObject pendingTools; // the choice for a chat that is not on the server yet; null: the default for new chats
-    private TextView toolsView;
     Runnable toolsSheet; // repaints the tools sheet while it is open
     String pendingSkill; // a skill whose instructions go along with the next message
     /** Messages waiting for the reply in progress to end: [{"id", "content", "steer", "attachments"}]. */
@@ -286,7 +331,7 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
     private String speakChat, speakText;
     private ImageView micButton;
     private TextView voiceLine;
-    private int micLook = -1;
+    private int micLook = -1, sendLook = -1;
     private JSONArray chats = new JSONArray();
     private JSONArray serverChats = new JSONArray(); // the server's part of the list; the chats kept on the phone join it
     /** No session with the server (never set up, or signed out) while a model on the phone keeps the app usable. */
@@ -302,19 +347,131 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
     private FrameLayout root;
     private LinearLayout drawer, list, chatRows, notice, composer, empty, fileBox;
     private SlashMenu slash;
-    private View scrim, chipDot, footDot;
+    private View scrim, stateDot;
     private ChatScroll scroll;
-    private TextView title, chipText, emptySub, emptyStart, effortView, contextView, footModel;
+    private TextView title, stateLine, emptySub, emptyStart, contextText;
+    private LinearLayout main, effortView, toolsView, contextView;
+    private Ring contextRing;
+    private ImageView freshButton, moreButton;
+    private String chatFilter = "", beforeEdit = "", noticeShown;
     private EditText input;
     private ImageView sendButton, attachButton, jump;
     private final Map<Long, MessageView> views = new HashMap<>();
+    private EditText chatSearch;
     private boolean drawerOpen, renderQueued;
     private long renderGap = 70;
 
     // ---------------------------------------------------------------------------------------------
     @Override
+    protected void attachBaseContext(Context base) {
+        super.attachBaseContext(base);
+        Configuration look = Theme.override(base);
+        if (look != null) applyOverrideConfiguration(look);
+    }
+
+    /** What is on the screen, handed to the activity that takes this one's place when the theme changes. */
+    private static final class Kept {
+        JSONObject chat, status, toolsDefault, pendingTools;
+        JSONArray prompts, sources, serverChats, queue;
+        List<Msg> messages;
+        String chatId, pendingSkill, text, webService, locationDetail;
+        long editing;
+        int editingFiles;
+        boolean webAvailable, autoCompact, reachable, live;
+    }
+
+    @Override
+    public Object onRetainNonConfigurationInstance() {
+        if (!ready) return null;
+        Kept k = new Kept();
+        k.chat = chat;
+        k.status = status;
+        k.toolsDefault = toolsDefault;
+        k.pendingTools = pendingTools;
+        k.prompts = prompts;
+        k.sources = sources;
+        k.serverChats = serverChats;
+        k.queue = queue;
+        k.messages = new ArrayList<>(messages);
+        k.chatId = chatId;
+        k.pendingSkill = pendingSkill;
+        k.text = input.getText().toString();
+        k.webService = webService;
+        k.locationDetail = locationDetail;
+        k.editing = editing;
+        k.editingFiles = editingFiles;
+        k.webAvailable = webAvailable;
+        k.autoCompact = autoCompact;
+        k.reachable = reachable;
+        k.live = live != null;
+        return k;
+    }
+
+    private void take(Kept k) {
+        chat = k.chat;
+        status = k.status;
+        toolsDefault = k.toolsDefault;
+        pendingTools = k.pendingTools;
+        prompts = k.prompts;
+        sources = k.sources;
+        serverChats = k.serverChats;
+        queue = k.queue;
+        if (!k.live) messages.addAll(k.messages); // a reply that is being written comes back with its chat in a moment
+        chatId = k.chatId;
+        pendingSkill = k.pendingSkill;
+        webService = k.webService;
+        locationDetail = k.locationDetail;
+        editing = k.editing;
+        editingFiles = k.editingFiles;
+        webAvailable = k.webAvailable;
+        autoCompact = k.autoCompact;
+        reachable = k.reachable;
+    }
+
+    private static boolean reopenLook;
+    private static Bitmap look;
+
+    @Override
+    protected void onDestroy() {
+        Sheets.closeAll();
+        super.onDestroy();
+    }
+
+    /** Another theme was chosen: the screen is made again in it, with the choice still open. */
+    void showInTheme() {
+        if (look != null || reopenLook) return;
+        reopenLook = true;
+        Sheets.hold();
+        View decor = getWindow().getDecorView();
+        // the screen is made again, which takes a moment: a picture of it as it was stands there meanwhile
+        decor.postDelayed(() -> {
+            if (!alive()) {
+                reopenLook = false;
+                return;
+            }
+            look = Bitmap.createBitmap(Math.max(1, decor.getWidth()), Math.max(1, decor.getHeight()), Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(look);
+            decor.draw(canvas);
+            Sheets.draw(canvas);
+            cover();
+            decor.postDelayed(Sheets::closeAll, 50); // once the picture is on the screen
+            decor.postDelayed(this::recreate, 80);
+        }, 50);
+    }
+
+    /** Puts the picture over everything in this window. */
+    private View cover() {
+        ImageView cover = new ImageView(this);
+        cover.setScaleType(ImageView.ScaleType.FIT_XY);
+        cover.setImageBitmap(look);
+        ((ViewGroup) getWindow().getDecorView()).addView(cover, new ViewGroup.LayoutParams(Ui.MATCH, Ui.MATCH));
+        return cover;
+    }
+
+    @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
+        Theme.apply(this, true);
         app = (App) getApplication();
         api = app.api;
         prefs = app.prefs;
@@ -332,8 +489,23 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
         if (saved != null) chatId = saved.getString("chat");
         String fromNotice = takeChatExtra(getIntent());
         if (fromNotice != null) chatId = fromNotice;
-        restoreDraft();
+        Kept kept = (Kept) getLastNonConfigurationInstance();
+        if (kept != null) take(kept);
+        if (kept == null) restoreDraft();
+        else setInput(kept.text);
         renderAll();
+        if (reopenLook) {
+            reopenLook = false;
+            Sheets.still = true; // they were open already: nothing slides in again
+            Sheets.settings(this);
+            Sheets.appearance(this);
+            Sheets.still = false;
+            if (look != null) {
+                View cover = cover();
+                look = null;
+                cover.postDelayed(() -> ((ViewGroup) cover.getParent()).removeView(cover), 80);
+            }
+        }
         handleShare(getIntent());
     }
 
@@ -401,7 +573,7 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
         app.voice.detach(this); // off the screen nothing is heard and nothing is read aloud
         app.voice.files.store.changed = null;
         saveDraft();
-        if (live != null && live.asking == null && chatId != null && !isFinishing() && !app.phone.writing(chatId)) {
+        if (live != null && live.asking == null && chatId != null && !isFinishing() && !isChangingConfigurations() && !app.phone.writing(chatId)) {
             // keep watching from a small service, so a notification can say when the reply is done
             ReplyService.watch(this, chatId, chat == null ? "" : chat.optString("title"), live.seq);
         }
@@ -534,36 +706,142 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
 
     // ---------------------------------------------------------------------------------------------
     // building the screen
+    /** A finger that moves sideways opens the list of chats from the left edge, and closes it from anywhere. */
+    private final class Root extends FrameLayout {
+        private final int slop = android.view.ViewConfiguration.get(MainActivity.this).getScaledPagingTouchSlop();
+        private float downX, downY, start;
+        private boolean dragging, may;
+        private android.view.VelocityTracker speed;
+
+        Root() {
+            super(MainActivity.this);
+        }
+
+        @Override
+        public boolean onInterceptTouchEvent(MotionEvent e) {
+            if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                downX = e.getX();
+                downY = e.getY();
+                dragging = false;
+                may = drawerOpen || downX < dp(40);
+                return false;
+            }
+            if (e.getActionMasked() != MotionEvent.ACTION_MOVE || !may) return false;
+            float x = e.getX() - downX, y = Math.abs(e.getY() - downY);
+            if (Math.abs(y) > slop && y > Math.abs(x)) may = false;
+            if (!may || Math.abs(x) < slop || Math.abs(x) < y * 1.5f || (x > 0) == drawerOpen) return false;
+            dragging = true;
+            downX = e.getX();
+            if (!drawerOpen) readyDrawer();
+            drawer.animate().cancel();
+            scrim.animate().cancel();
+            start = drawer.getTranslationX();
+            speed = android.view.VelocityTracker.obtain();
+            return true;
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent e) {
+            if (!dragging) return super.onTouchEvent(e);
+            speed.addMovement(e);
+            int wide = drawerWidth();
+            float x = Math.max(-wide, Math.min(0, start + e.getX() - downX));
+            if (e.getActionMasked() == MotionEvent.ACTION_MOVE) {
+                drawer.setTranslationX(x);
+                scrim.setAlpha(1 + x / wide);
+            } else if (e.getActionMasked() == MotionEvent.ACTION_UP || e.getActionMasked() == MotionEvent.ACTION_CANCEL) {
+                dragging = false;
+                speed.computeCurrentVelocity(1000);
+                float v = speed.getXVelocity();
+                speed.recycle();
+                boolean open = Math.abs(v) > dp(400) ? v > 0 : x > -wide / 2f;
+                drawerOpen = true;
+                if (open) openDrawer();
+                else closeDrawer();
+            }
+            return true;
+        }
+    }
+
+    /** How full the context is, as a ring. */
+    private static final class Ring extends View {
+        private final android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private float share;
+
+        Ring(Context c) {
+            super(c);
+            paint.setStyle(android.graphics.Paint.Style.STROKE);
+            paint.setStrokeWidth(Ui.dp(c, 2.4f));
+            paint.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+        }
+
+        void set(float share) {
+            this.share = share;
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(android.graphics.Canvas canvas) {
+            float in = paint.getStrokeWidth() / 2 + 1;
+            paint.setColor(Ui.blend(Ui.color(getContext(), R.color.muted), Ui.color(getContext(), R.color.surface2), 0.6f));
+            canvas.drawOval(in, in, getWidth() - in, getHeight() - in, paint);
+            paint.setColor(Ui.color(getContext(), share > 0.85f ? R.color.warn : R.color.accent));
+            if (share > 0) canvas.drawArc(in, in, getWidth() - in, getHeight() - in, -90, Math.max(8, 360 * Math.min(1, share)), false, paint);
+        }
+    }
+
+    /** A round button of the message box: 48 dp to touch, the circle a little smaller. */
+    private ImageView round(int icon, String description, int ground, int tint) {
+        ImageView v = Ui.iconButton(this, icon, description);
+        paintRound(v, ground, tint);
+        return v;
+    }
+
+    private void paintRound(ImageView v, int ground, int tint) {
+        v.setColorFilter(Ui.color(this, tint));
+        v.setBackground(new Ui.Inset(Ui.ripple(this, ground == 0 ? null : Ui.round(this, Ui.color(this, ground), 20), 20), dp(4)));
+    }
+
     private void buildUi() {
-        root = new FrameLayout(this);
-        LinearLayout main = Ui.column(this);
+        root = new Root();
+        main = Ui.column(this);
         root.addView(main, new FrameLayout.LayoutParams(Ui.MATCH, Ui.MATCH));
 
-        // top bar
+        // top bar: the chat's name over the model that answers in it
         LinearLayout bar = Ui.row(this);
-        bar.setPadding(dp(2), dp(3), dp(10), dp(3));
+        bar.setPadding(dp(4), dp(4), dp(4), dp(4));
         ImageView menu = Ui.iconButton(this, R.drawable.ic_menu, "Chats");
         menu.setOnClickListener(v -> openDrawer());
         bar.addView(menu);
+        LinearLayout centre = Ui.column(this);
+        centre.setGravity(Gravity.CENTER_VERTICAL);
+        centre.setMinimumHeight(dp(48));
+        centre.setPadding(dp(10), dp(3), dp(10), dp(3));
+        centre.setBackground(Ui.ripple(this, null, 14));
+        Ui.tappable(centre);
         title = Ui.text(this, "", 16.5f, R.color.text);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
+        Ui.medium(title);
         Ui.singleLine(title);
-        title.setPadding(dp(6), dp(10), dp(8), dp(10));
-        title.setOnClickListener(v -> { if (chat != null) Sheets.chat(this); });
-        bar.addView(title, Ui.lp(0, Ui.WRAP, 1));
-        LinearLayout chip = Ui.row(this);
-        chip.setPadding(dp(11), dp(7), dp(12), dp(7));
-        chip.setBackground(Ui.ripple(this, Ui.round(this, Ui.color(this, R.color.surface2), 16, Ui.color(this, R.color.border)), 16));
-        chipDot = new View(this);
-        chip.addView(chipDot, Ui.margins(Ui.lp(dp(8), dp(8)), 0, 0, dp(7), 0));
-        chipText = Ui.text(this, "…", 13.5f, R.color.text);
-        Ui.singleLine(chipText);
-        chipText.setMaxWidth(dp(190)); // a long model name leaves the chat's title its room
-        chip.addView(chipText);
-        chip.setOnClickListener(v -> Sheets.model(this));
-        bar.addView(chip);
+        centre.addView(title, Ui.lp(Ui.WRAP, Ui.WRAP));
+        LinearLayout under = Ui.row(this);
+        stateDot = new View(this);
+        under.addView(stateDot, Ui.margins(Ui.lp(dp(7), dp(7)), 0, 0, dp(6), 0));
+        stateLine = Ui.text(this, "", 13, R.color.muted);
+        Ui.singleLine(stateLine);
+        LinearLayout.LayoutParams stateAt = Ui.lp(Ui.WRAP, Ui.WRAP);
+        stateAt.weight = 0.001f; // gives way to the arrow when the name is long
+        under.addView(stateLine, stateAt);
+        under.addView(Ui.icon(this, R.drawable.ic_expand, R.color.muted), Ui.margins(Ui.lp(dp(16), dp(16)), dp(2), 0, 0, 0));
+        centre.addView(under, Ui.lp(Ui.WRAP, Ui.WRAP));
+        centre.setOnClickListener(v -> Sheets.model(this));
+        bar.addView(centre, Ui.lp(0, Ui.WRAP, 1));
+        freshButton = Ui.iconButton(this, R.drawable.ic_new, "New chat");
+        freshButton.setOnClickListener(v -> newChat());
+        bar.addView(freshButton);
+        moreButton = Ui.iconButton(this, R.drawable.ic_more, "More for this chat");
+        moreButton.setOnClickListener(v -> chatMenu());
+        bar.addView(moreButton);
         main.addView(bar, Ui.lp(Ui.MATCH, Ui.WRAP));
-        main.addView(line(), Ui.lp(Ui.MATCH, Math.max(1, dp(1))));
 
         // conversation
         FrameLayout content = new FrameLayout(this);
@@ -574,8 +852,8 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
         empty = Ui.column(this);
         empty.setGravity(Gravity.CENTER_HORIZONTAL);
         empty.setPadding(dp(30), 0, dp(30), dp(30));
-        TextView emptyTitle = Ui.text(this, "What do you want to ask?", 21, R.color.text);
-        emptyTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        TextView emptyTitle = Ui.text(this, "What do you want to ask?", 22, R.color.text);
+        Ui.medium(emptyTitle);
         emptyTitle.setGravity(Gravity.CENTER);
         empty.addView(emptyTitle);
         emptySub = Ui.text(this, "", 14.5f, R.color.muted);
@@ -587,58 +865,47 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
         emptyStart.setOnClickListener(v -> Sheets.model(this));
         empty.addView(emptyStart, Ui.margins(Ui.lp(Ui.WRAP, Ui.WRAP), 0, dp(16), 0, 0));
         content.addView(empty, new FrameLayout.LayoutParams(Ui.MATCH, Ui.WRAP, Gravity.CENTER));
-        jump = new ImageView(this);
-        jump.setImageResource(R.drawable.ic_down);
-        jump.setColorFilter(Ui.color(this, R.color.text));
-        jump.setPadding(dp(9), dp(9), dp(9), dp(9));
-        jump.setBackground(Ui.ripple(this, Ui.round(this, Ui.color(this, R.color.surface), 20, Ui.color(this, R.color.border)), 20));
-        jump.setElevation(dp(3));
-        jump.setContentDescription("Go to the newest message");
+        jump = Ui.iconButton(this, R.drawable.ic_down, "Go to the newest message");
+        jump.setBackground(new Ui.Inset(
+                Ui.ripple(this, Ui.round(this, Ui.color(this, R.color.surface), 20, Ui.color(this, R.color.border)), 20), dp(4)));
         jump.setVisibility(View.GONE);
         jump.setOnClickListener(v -> scroll.follow(true));
         scroll.changed = this::paintJump;
-        FrameLayout.LayoutParams jumpParams = new FrameLayout.LayoutParams(dp(40), dp(40), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        jumpParams.bottomMargin = dp(10);
+        FrameLayout.LayoutParams jumpParams = new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        jumpParams.bottomMargin = dp(4);
         content.addView(jump, jumpParams);
-        // the conversation and the notice under it share a frame, so the list of commands can float over both
-        FrameLayout upper = new FrameLayout(this);
-        LinearLayout upperColumn = Ui.column(this);
-        upper.addView(upperColumn, new FrameLayout.LayoutParams(Ui.MATCH, Ui.MATCH));
-        upperColumn.addView(content, Ui.lp(Ui.MATCH, 0, 1));
-        main.addView(upper, Ui.lp(Ui.MATCH, 0, 1));
+        main.addView(content, Ui.lp(Ui.MATCH, 0, 1));
 
         // notice (editing, a model being started, a start that failed) and composer
         notice = Ui.column(this);
         notice.setVisibility(View.GONE);
-        notice.setBackground(Ui.round(this, Ui.color(this, R.color.surface2), 14, Ui.color(this, R.color.border)));
-        notice.setPadding(dp(14), dp(10), dp(14), dp(10));
-        upperColumn.addView(notice, Ui.lp(Ui.MATCH, Ui.WRAP));
-        slash = new SlashMenu(this, upper);
+        notice.setBackground(Ui.round(this, Ui.color(this, R.color.surface2), 16));
+        notice.setPadding(dp(16), dp(6), dp(8), dp(6));
+        notice.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        main.addView(notice, Ui.lp(Ui.MATCH, Ui.WRAP));
 
         composer = Ui.column(this);
         queueBox = Ui.column(this);
         queueBox.setVisibility(View.GONE);
         composer.addView(queueBox, Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), 0, 0, 0, dp(6)));
+        // the message box: commands, files and the voice's line over the text, everything that acts on it below
+        LinearLayout card = Ui.column(this);
+        card.setBackground(Ui.round(this, Ui.color(this, R.color.surface), 26, Ui.color(this, R.color.border)));
+        card.setClipToOutline(true);
+        slash = new SlashMenu(this, content);
+        card.addView(slash.view(), Ui.lp(Ui.MATCH, 0));
         fileBox = Ui.column(this);
         fileBox.setVisibility(View.GONE);
-        composer.addView(fileBox, Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), 0, 0, 0, dp(6)));
-        voiceLine = Ui.text(this, "", 13, R.color.muted);
-        voiceLine.setPadding(dp(12), dp(4), dp(12), dp(4));
+        fileBox.setPadding(dp(10), dp(6), dp(10), 0);
+        card.addView(fileBox, Ui.lp(Ui.MATCH, Ui.WRAP));
+        voiceLine = Ui.text(this, "", 14, R.color.accent);
+        voiceLine.setGravity(Gravity.CENTER_VERTICAL);
+        voiceLine.setMinHeight(dp(44));
+        voiceLine.setPadding(dp(18), dp(4), dp(18), 0);
         voiceLine.setVisibility(View.GONE);
-        voiceLine.setOnClickListener(v -> app.voice.hush()); // a tap on "Reading the answer aloud" stops it
-        composer.addView(voiceLine, Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), 0, 0, 0, dp(4)));
-        LinearLayout inputRow = Ui.row(this);
-        inputRow.setGravity(Gravity.BOTTOM);
-        inputRow.setBackground(Ui.round(this, Ui.color(this, R.color.surface), 24, Ui.color(this, R.color.border)));
-        inputRow.setPadding(dp(4), dp(2), dp(4), dp(2));
-        attachButton = new ImageView(this);
-        attachButton.setImageResource(R.drawable.ic_attach);
-        attachButton.setColorFilter(Ui.color(this, R.color.muted));
-        attachButton.setPadding(dp(9), dp(9), dp(9), dp(9));
-        attachButton.setBackground(Ui.ripple(this, null, 20));
-        attachButton.setContentDescription("Attach text files");
-        attachButton.setOnClickListener(v -> pickFiles());
-        inputRow.addView(attachButton, Ui.margins(Ui.lp(dp(40), dp(40)), 0, 0, dp(2), dp(2)));
+        voiceLine.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        voiceLine.setOnClickListener(v -> app.voice.hush()); // a tap on "Reading aloud" stops it
+        card.addView(voiceLine, Ui.lp(Ui.MATCH, Ui.WRAP));
         Box box = new Box(this);
         box.back = () -> {
             if (!slash.shown()) return false;
@@ -654,9 +921,9 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         Ui.noLearning(input);
         input.setMaxLines(7);
-        input.setMinHeight(dp(44));
+        input.setMinHeight(dp(48));
         input.setGravity(Gravity.CENTER_VERTICAL);
-        input.setPadding(0, dp(10), dp(6), dp(10));
+        input.setPadding(dp(18), dp(12), dp(18), dp(4));
         input.addTextChangedListener(new TextWatcher() {
             private String was = "";
             private boolean fixing;
@@ -704,24 +971,54 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
             else return false;
             return true;
         });
-        inputRow.addView(input, Ui.lp(0, Ui.WRAP, 1));
+        card.addView(input, Ui.lp(Ui.MATCH, Ui.WRAP));
+        LinearLayout tools = Ui.row(this);
+        tools.setPadding(dp(4), 0, dp(4), dp(2));
+        attachButton = round(R.drawable.ic_attach, "Attach text files", 0, R.color.muted);
+        attachButton.setOnClickListener(v -> pickFiles());
+        tools.addView(attachButton);
+        LinearLayout chips = Ui.row(this);
+        effortView = Ui.chip(this, R.drawable.ic_think, R.color.surface2);
+        effortView.setOnClickListener(v -> effortMenu());
+        chips.addView(effortView);
+        toolsView = Ui.chip(this, R.drawable.ic_tools, R.color.surface2);
+        toolsView.setVisibility(View.GONE);
+        toolsView.setOnClickListener(v -> {
+            if (toPhone()) PhoneSheet.tools(this);
+            else Sheets.tools(this, false);
+        });
+        chips.addView(toolsView, Ui.margins(Ui.lp(Ui.WRAP, Ui.WRAP), dp(6), 0, 0, 0));
+        contextView = Ui.row(this);
+        contextView.setMinimumHeight(dp(48));
+        contextView.setPadding(dp(16), 0, dp(16), 0);
+        contextView.setBackground(Ui.inset(Ui.ripple(this, null, 18), dp(6)));
+        Ui.tappable(contextView);
+        contextRing = new Ring(this);
+        contextView.addView(contextRing, Ui.margins(Ui.lp(dp(16), dp(16)), 0, 0, 0, 0));
+        contextText = Ui.text(this, "", 13.5f, R.color.muted);
+        Ui.singleLine(contextText);
+        contextView.addView(contextText, Ui.margins(Ui.lp(Ui.WRAP, Ui.WRAP), dp(6), 0, 0, 0));
+        contextView.setOnClickListener(v -> ContextSheet.show(this)); // what fills the window, part by part
+        chips.addView(contextView);
+        HorizontalScrollView chipScroll = new HorizontalScrollView(this); // large type or a long name: they slide
+        chipScroll.setHorizontalScrollBarEnabled(false);
+        chipScroll.setHorizontalFadingEdgeEnabled(true);
+        chipScroll.setFadingEdgeLength(dp(16));
+        chipScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        chipScroll.addView(chips);
+        tools.addView(chipScroll, Ui.lp(0, Ui.WRAP, 1));
         // while a reply is being written the main button stops it; this one sends what was typed meanwhile
-        queueButton = new ImageView(this);
-        queueButton.setImageResource(R.drawable.ic_send);
-        queueButton.setPadding(dp(9), dp(9), dp(9), dp(9));
-        queueButton.setColorFilter(Ui.color(this, R.color.accent));
-        queueButton.setBackground(Ui.ripple(this, Ui.round(this, Ui.color(this, R.color.surface2), 20, Ui.color(this, R.color.border)), 20));
-        queueButton.setContentDescription("Send when the reply is done. Hold to send now.");
+        queueButton = round(R.drawable.ic_send, "Send when the reply is done. Hold to send now", R.color.surface2, R.color.accent);
         queueButton.setVisibility(View.GONE);
         queueButton.setOnClickListener(v -> send());
         queueButton.setOnLongClickListener(v -> {
             sendText(input.getText().toString(), "steer");
             return true;
         });
-        inputRow.addView(queueButton, Ui.margins(Ui.lp(dp(40), dp(40)), 0, 0, dp(6), dp(2)));
+        tools.addView(queueButton);
         // the microphone: held while you talk, or tapped; while an answer is read aloud a tap stops the reading
-        micButton = new ImageView(this);
-        micButton.setPadding(dp(9), dp(9), dp(9), dp(9));
+        micButton = round(R.drawable.ic_mic, "", 0, R.color.muted);
+        micButton.setTooltipText(null); // holding it is talking
         micButton.setVisibility(View.GONE);
         micButton.setOnTouchListener((v, event) -> {
             switch (event.getActionMasked()) {
@@ -743,34 +1040,15 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
             app.voice.press();
             app.voice.release();
         });
-        inputRow.addView(micButton, Ui.margins(Ui.lp(dp(40), dp(40)), 0, 0, dp(2), dp(2)));
-        sendButton = new ImageView(this);
-        sendButton.setPadding(dp(9), dp(9), dp(9), dp(9));
-        sendButton.setColorFilter(Ui.color(this, R.color.on_accent));
-        sendButton.setBackground(Ui.ripple(this, Ui.round(this, Ui.color(this, R.color.accent), 20), 20));
+        tools.addView(micButton);
+        sendButton = round(R.drawable.ic_send, "Send", R.color.accent, R.color.on_accent);
         sendButton.setOnClickListener(v -> {
             if (live != null) stopReply();
             else send();
         });
-        inputRow.addView(sendButton, Ui.margins(Ui.lp(dp(40), dp(40)), 0, 0, 0, dp(2)));
-        composer.addView(inputRow, Ui.lp(Ui.MATCH, Ui.WRAP));
-        LinearLayout meta = Ui.row(this);
-        effortView = Ui.action(this, "");
-        effortView.setOnClickListener(v -> effortMenu());
-        meta.addView(effortView);
-        toolsView = Ui.action(this, "");
-        toolsView.setVisibility(View.GONE);
-        toolsView.setOnClickListener(v -> {
-            if (toPhone()) PhoneSheet.tools(this);
-            else Sheets.tools(this, false);
-        });
-        meta.addView(toolsView);
-        contextView = Ui.text(this, "", 12.5f, R.color.muted);
-        contextView.setGravity(Gravity.END);
-        contextView.setPadding(dp(8), dp(6), dp(8), dp(6));
-        contextView.setOnClickListener(v -> ContextSheet.show(this)); // what fills the window, part by part
-        meta.addView(contextView, Ui.lp(0, Ui.WRAP, 1));
-        composer.addView(meta, Ui.lp(Ui.MATCH, Ui.WRAP));
+        tools.addView(sendButton);
+        card.addView(tools, Ui.lp(Ui.MATCH, Ui.WRAP));
+        composer.addView(card, Ui.lp(Ui.MATCH, Ui.WRAP));
         main.addView(composer, Ui.lp(Ui.MATCH, Ui.WRAP));
 
         // drawer
@@ -786,44 +1064,69 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
         drawer.setClickable(true);
         drawer.setVisibility(View.GONE);
         root.addView(drawer, new FrameLayout.LayoutParams(drawerWidth(), Ui.MATCH));
+        Ui.pane(drawer, "Chats");
         LinearLayout head = Ui.row(this);
-        head.setPadding(dp(18), dp(8), dp(6), dp(4));
+        head.setPadding(dp(20), dp(4), dp(4), 0);
         head.addView(Ui.heading(this, "Chats"), Ui.lp(0, Ui.WRAP, 1));
         ImageView close = Ui.iconButton(this, R.drawable.ic_close, "Close");
         close.setOnClickListener(v -> closeDrawer());
         head.addView(close);
         drawer.addView(head, Ui.lp(Ui.MATCH, Ui.WRAP));
-        TextView fresh = Ui.button(this, "New chat", Ui.PRIMARY);
-        fresh.setOnClickListener(v -> {
+        LinearLayout find = Ui.row(this);
+        find.setBackground(Ui.round(this, Ui.color(this, R.color.surface2), 24));
+        find.setPadding(dp(14), 0, 0, 0);
+        find.addView(Ui.icon(this, R.drawable.ic_search, R.color.muted), Ui.lp(dp(20), dp(20)));
+        EditText words = Ui.field(this, "Search chats", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        words.setBackground(null);
+        words.setSingleLine(true);
+        words.setImeOptions(words.getImeOptions() | android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+        words.setPadding(dp(10), 0, dp(4), 0);
+        find.addView(words, Ui.lp(0, Ui.WRAP, 1));
+        ImageView clear = Ui.iconButton(this, R.drawable.ic_close, "Clear search");
+        clear.setColorFilter(Ui.color(this, R.color.muted));
+        clear.setPadding(dp(14), dp(14), dp(14), dp(14));
+        clear.setVisibility(View.GONE);
+        clear.setOnClickListener(v -> words.setText(""));
+        find.addView(clear);
+        words.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence t, int start, int count, int after) {}
+
+            @Override
+            public void onTextChanged(CharSequence t, int start, int before, int count) {}
+
+            @Override
+            public void afterTextChanged(Editable t) {
+                chatFilter = t.toString().trim().toLowerCase(java.util.Locale.ROOT);
+                clear.setVisibility(t.length() == 0 ? View.GONE : View.VISIBLE);
+                renderChatRows();
+            }
+        });
+        chatSearch = words;
+        drawer.addView(find, Ui.margins(Ui.lp(Ui.MATCH, dp(48)), dp(12), dp(4), dp(12), dp(8)));
+        LinearLayout fresh = Rows.action(this, R.drawable.ic_new, "New chat", null, false, () -> {
             closeDrawer();
             newChat();
         });
-        drawer.addView(fresh, Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), dp(14), dp(4), dp(14), dp(10)));
+        fresh.setPadding(dp(12), 0, dp(12), 0);
+        fresh.setMinimumHeight(dp(48));
+        fresh.setBackground(Ui.ripple(this, null, 14));
+        ((ImageView) fresh.getChildAt(0)).setColorFilter(Ui.color(this, R.color.accent));
+        TextView freshWords = (TextView) ((LinearLayout) fresh.getChildAt(1)).getChildAt(0);
+        freshWords.setTextColor(Ui.color(this, R.color.accent));
+        Ui.medium(freshWords);
+        drawer.addView(fresh, Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), dp(8), 0, dp(8), 0));
         ScrollView rowsScroll = new ScrollView(this);
         chatRows = Ui.column(this);
         chatRows.setPadding(dp(8), 0, dp(8), dp(8));
         rowsScroll.addView(chatRows, new FrameLayout.LayoutParams(Ui.MATCH, Ui.WRAP));
         drawer.addView(rowsScroll, Ui.lp(Ui.MATCH, 0, 1));
-        drawer.addView(line(), Ui.lp(Ui.MATCH, Math.max(1, dp(1))));
-        LinearLayout footModelRow = Ui.row(this);
-        footModelRow.setPadding(dp(18), dp(14), dp(18), dp(14));
-        footModelRow.setBackground(Ui.ripple(this, null, 0));
-        footDot = new View(this);
-        footModelRow.addView(footDot, Ui.margins(Ui.lp(dp(8), dp(8)), 0, 0, dp(10), 0));
-        footModel = Ui.text(this, "Model", 15, R.color.text);
-        footModelRow.addView(footModel);
-        footModelRow.setOnClickListener(v -> {
-            closeDrawer();
-            Sheets.model(this);
-        });
-        drawer.addView(footModelRow, Ui.lp(Ui.MATCH, Ui.WRAP));
-        TextView settings = Ui.text(this, "Settings", 15, R.color.text);
-        settings.setPadding(dp(18), dp(14), dp(18), dp(16));
-        settings.setBackground(Ui.ripple(this, null, 0));
-        settings.setOnClickListener(v -> {
+        drawer.addView(line(), Ui.lp(Ui.MATCH, Math.max(1, dp(0.7f))));
+        LinearLayout settings = Rows.action(this, R.drawable.ic_settings, "Settings", null, false, () -> {
             closeDrawer();
             Sheets.settings(this);
         });
+        settings.setPadding(dp(20), 0, dp(20), 0);
         drawer.addView(settings, Ui.lp(Ui.MATCH, Ui.WRAP));
 
         setContentView(root);
@@ -846,9 +1149,9 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
         int width = getResources().getDisplayMetrics().widthPixels;
         int side = Math.max(dp(14), (width - dp(760)) / 2);
         list.setPadding(side, dp(12), side, dp(18));
-        composer.setPadding(side - dp(4), dp(8), side - dp(4), dp(4));
-        slash.setSides(side - dp(4), side - dp(4));
-        ((LinearLayout.LayoutParams) notice.getLayoutParams()).setMargins(side - dp(4), dp(6), side - dp(4), 0);
+        int out = side - dp(6);
+        composer.setPadding(out, dp(6), out, dp(8));
+        ((LinearLayout.LayoutParams) notice.getLayoutParams()).setMargins(out, dp(6), out, 0);
         drawer.getLayoutParams().width = drawerWidth();
         if (!drawerOpen) drawer.setTranslationX(-drawerWidth());
         drawer.requestLayout();
@@ -883,12 +1186,8 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
         Ui.toast(this, failure.getMessage());
     }
 
-    void confirm(String text, String yes, Runnable action) {
-        new AlertDialog.Builder(this)
-                .setMessage(text)
-                .setNegativeButton("Cancel", null)
-                .setPositiveButton(yes, (dialog, which) -> action.run())
-                .show();
+    void confirm(String title, String text, String yes, boolean danger, Runnable action) {
+        Ask.confirm(this, title, text, yes, danger, action);
     }
 
     void openSetup(String note) {
@@ -977,11 +1276,7 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
 
     private void renderChatRows() {
         chatRows.removeAllViews();
-        if (chats.length() == 0) {
-            TextView none = Ui.text(this, "No chats yet.", 14.5f, R.color.muted);
-            none.setPadding(dp(10), dp(12), dp(10), dp(12));
-            chatRows.addView(none);
-        }
+        boolean finding = !chatFilter.isEmpty();
         // pinned chats first, as they were; the others in groups by the day they were last changed, each group
         // under a header that opens and closes it
         java.util.List<JSONObject> pinnedRows = new ArrayList<>();
@@ -992,7 +1287,7 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
         String activeGroup = null;
         for (int i = 0; i < chats.length(); i++) {
             JSONObject row = chats.optJSONObject(i);
-            if (row == null) continue;
+            if (row == null || finding && !row.optString("title").toLowerCase(java.util.Locale.ROOT).contains(chatFilter)) continue;
             if (row.optBoolean("pinned")) {
                 pinnedRows.add(row);
                 continue;
@@ -1006,8 +1301,13 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
             groups.get(key).add(row);
             if (row.optString("id").equals(chatId)) activeGroup = key;
         }
+        if (pinnedRows.isEmpty() && groups.isEmpty()) {
+            TextView none = Ui.text(this, finding ? "No chat with that name" : "No chats yet", 14.5f, R.color.muted);
+            none.setPadding(dp(12), dp(14), dp(12), dp(12));
+            chatRows.addView(none);
+        }
         if (!pinnedRows.isEmpty()) {
-            chatRows.addView(sectionHead("Pinned", true));
+            chatRows.addView(sectionHead("Pinned"));
             for (JSONObject row : pinnedRows) chatRows.addView(chatLine(row), Ui.lp(Ui.MATCH, Ui.WRAP));
         }
         android.content.SharedPreferences folds = getSharedPreferences("app", MODE_PRIVATE);
@@ -1016,88 +1316,114 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
             java.util.List<JSONObject> rows = group.getValue();
             // Today and Yesterday are open, and so is the group of the chat that is open; a choice of the user's stays
             boolean fallback = ChatDates.openByDefault(key) || key.equals(activeGroup);
-            boolean open = folds.getBoolean("chatgroup." + key, fallback);
+            boolean open = finding || folds.getBoolean("chatgroup." + key, fallback);
             chatRows.addView(groupHead(key, labels.get(key), rows.size(), open));
             if (open) for (JSONObject row : rows) chatRows.addView(chatLine(row), Ui.lp(Ui.MATCH, Ui.WRAP));
         }
     }
 
-    private TextView sectionHead(String text, boolean first) {
-        TextView head = Ui.text(this, text, 12.5f, R.color.muted);
-        head.setPadding(dp(12), dp(first ? 2 : 12), dp(12), dp(4));
+    private TextView sectionHead(String text) {
+        TextView head = Rows.title(this, text);
+        head.setPadding(dp(12), dp(12), dp(12), dp(6));
         return head;
     }
 
     /** The header of a group of chats by date: its name, how many chats, and whether it is open. A tap turns it. */
     private View groupHead(String key, String label, int count, boolean open) {
         LinearLayout head = Ui.row(this);
-        head.setGravity(Gravity.CENTER_VERTICAL);
-        head.setBackground(Ui.ripple(this, null, 10));
-        head.setClickable(true);
-        head.setMinimumHeight(dp(44));
-        TextView name = Ui.text(this, label, 12.5f, R.color.muted);
-        name.setTypeface(Typeface.DEFAULT_BOLD);
+        head.setBackground(Ui.ripple(this, null, 14));
+        head.setMinimumHeight(dp(48));
+        TextView name = Rows.title(this, label);
+        name.setPadding(0, 0, 0, 0);
         head.addView(name, Ui.lp(0, Ui.WRAP, 1));
-        TextView number = Ui.text(this, String.valueOf(count), 12.5f, R.color.muted);
-        head.addView(number, Ui.margins(Ui.lp(Ui.WRAP, Ui.WRAP), 0, 0, dp(8), 0));
-        TextView chevron = Ui.text(this, open ? "▾" : "▸", 14, R.color.muted);
-        head.addView(chevron);
-        head.setPadding(dp(12), dp(8), dp(14), dp(8));
+        if (!open) head.addView(Ui.text(this, String.valueOf(count), 13.5f, R.color.muted), Ui.margins(Ui.lp(Ui.WRAP, Ui.WRAP), 0, 0, dp(6), 0));
+        ImageView arrow = Ui.icon(this, R.drawable.ic_expand, R.color.muted);
+        arrow.setRotation(open ? 180 : 0);
+        head.addView(arrow, Ui.lp(dp(20), dp(20)));
+        head.setPadding(dp(12), dp(8), dp(14), dp(4));
+        Ui.tappable(head);
         head.setContentDescription(label + ", " + count + (count == 1 ? " chat, " : " chats, ") + (open ? "open" : "closed"));
         head.setOnClickListener(v -> {
+            if (!chatFilter.isEmpty()) return;
             getSharedPreferences("app", MODE_PRIVATE).edit().putBoolean("chatgroup." + key, !open).apply();
+            Motion.change(chatRows);
             renderChatRows();
         });
         return head;
     }
 
-    /** One chat in the list: its name, and a button to delete it. */
+    /** One chat in the list: its name, where it is kept when that is the phone, and what can be done with it. */
     private View chatLine(JSONObject row) {
-            String id = row.optString("id");
-            boolean pinned = row.optBoolean("pinned");
-            String name = row.optString("title").isEmpty() ? "New chat" : row.optString("title");
-            CharSequence label = name;
-            if (row.optBoolean("live")) {
-                SpannableString marked = new SpannableString("●  " + name);
-                marked.setSpan(new ForegroundColorSpan(Ui.color(this, R.color.accent)), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-                label = marked;
-            }
-            TextView view = Ui.text(this, label, 15.5f, R.color.text);
-            Ui.singleLine(view);
-            view.setPadding(dp(12), dp(12), dp(4), dp(12));
-            boolean current = id.equals(chatId);
-            LinearLayout line = Ui.row(this);
-            line.setGravity(Gravity.CENTER_VERTICAL);
-            line.setBackground(Ui.ripple(this, current ? Ui.round(this, Ui.color(this, R.color.surface2), 10) : null, 10));
-            line.setClickable(true);
-            line.setOnClickListener(v -> {
-                closeDrawer();
-                if (!id.equals(chatId)) openChat(id);
+        String id = row.optString("id");
+        boolean pinned = row.optBoolean("pinned"), current = id.equals(chatId), writing = row.optBoolean("live");
+        String name = row.optString("title").isEmpty() ? "New chat" : row.optString("title");
+        LinearLayout line = Ui.row(this);
+        line.setPadding(dp(12), 0, 0, 0);
+        line.setMinimumHeight(dp(48));
+        line.setBackground(Ui.ripple(this, current ? Ui.round(this, Ui.color(this, R.color.surface2), 14) : null, 14));
+        if (writing) {
+            View dot = new View(this);
+            dot.setBackground(Ui.round(this, Ui.color(this, R.color.accent), 4));
+            line.addView(dot, Ui.margins(Ui.lp(dp(8), dp(8)), 0, 0, dp(9), 0));
+        }
+        TextView view = Ui.text(this, name, 15.5f, R.color.text);
+        if (current) Ui.medium(view);
+        Ui.singleLine(view);
+        line.addView(view, Ui.lp(0, Ui.WRAP, 1));
+        if (row.optBoolean("local")) line.addView(Ui.icon(this, R.drawable.ic_phone, R.color.muted), Ui.margins(Ui.lp(dp(16), dp(16)), dp(6), 0, 0, 0));
+        line.setContentDescription(name + (row.optBoolean("local") ? ", kept on this phone" : "") + (writing ? ", a reply is being written" : "") + (current ? ", open now" : ""));
+        Ui.tappable(line);
+        line.setOnClickListener(v -> {
+            closeDrawer();
+            if (!id.equals(chatId)) openChat(id);
+        });
+        ImageView more = Ui.quietIcon(this, R.drawable.ic_more, "More for " + name);
+        View.OnClickListener open = v -> new Menu(this)
+                .add(R.drawable.ic_pin, pinned ? "Unpin" : "Pin to the top", false, () -> pinChat(id, !pinned))
+                .add(R.drawable.ic_edit, "Rename", false, () -> rename(id, name))
+                .add(R.drawable.ic_delete, "Delete", true, () -> deleteChat(id, name)).show(more, true);
+        more.setOnClickListener(open);
+        line.setOnLongClickListener(v -> {
+            open.onClick(v);
+            return true;
+        });
+        line.addView(more);
+        return line;
+    }
+
+    /** What can be done with the open chat, from the dots in the top bar. */
+    private void chatMenu() {
+        if (chatId == null || chat == null) return;
+        String id = chatId, name = chat.optString("title").isEmpty() ? "New chat" : chat.optString("title");
+        boolean pinned = chat.optBoolean("pinned");
+        Menu menu = new Menu(this).add(R.drawable.ic_edit, "Rename", false, () -> rename(id, name))
+                .add(R.drawable.ic_note, "Instructions", false, () -> Sheets.chat(this))
+                .add(R.drawable.ic_pin, pinned ? "Unpin" : "Pin to the top", false, () -> pinChat(id, !pinned));
+        if (!messages.isEmpty()) {
+            menu.add(R.drawable.ic_copy, "Copy chat", false, () -> Ui.copy(this, chatAsText()));
+            menu.add(R.drawable.ic_share, "Share chat", false, () -> {
+                Intent send = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_SUBJECT, name).putExtra(Intent.EXTRA_TEXT, chatAsText());
+                startActivity(Intent.createChooser(send, "Share chat"));
             });
-            line.setOnLongClickListener(v -> {
-                PopupMenu menu = new PopupMenu(this, view);
-                menu.getMenu().add(0, 0, 0, pinned ? "Unpin" : "Pin to the top");
-                menu.getMenu().add(0, 1, 1, "Delete");
-                menu.setOnMenuItemClickListener(item -> {
-                    if (item.getItemId() == 0) pinChat(id, !pinned);
-                    else deleteChat(id, name);
-                    return true;
-                });
-                menu.show();
-                return true;
-            });
-            line.addView(view, Ui.lp(0, Ui.WRAP, 1));
-            if (row.optBoolean("local")) {
-                TextView where = Ui.text(this, "on phone", 12, R.color.muted);
-                where.setContentDescription("kept on this phone");
-                line.addView(where);
-            }
-            ImageView delete = Ui.iconButton(this, R.drawable.ic_close, "Delete " + name);
-            delete.setAlpha(0.55f);
-            delete.setPadding(dp(11), dp(11), dp(11), dp(11));
-            delete.setOnClickListener(v -> deleteChat(id, name));
-            line.addView(delete, Ui.lp(dp(40), dp(40)));
-            return line;
+        }
+        menu.add(R.drawable.ic_delete, "Delete", true, () -> deleteChat(id, name)).show(moreButton, true);
+    }
+
+    private void rename(String id, String name) {
+        EditText field = Ui.field(this, "Name", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        field.setText(name);
+        field.setSelectAllOnFocus(true);
+        android.app.Dialog dialog = Ask.show(this, "Rename chat", null, field, "Rename", false, () -> {
+            String wanted = field.getText().toString().trim();
+            if (wanted.isEmpty()) return "Enter a name.";
+            call("PATCH", "/api/chats/" + id, Api.json("title", wanted), result -> {
+                if (id.equals(chatId)) chatChanged(result.optJSONObject("chat"));
+                else refreshChats();
+            }, null);
+            return null;
+        });
+        if (dialog.getWindow() != null) dialog.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+        field.requestFocus();
     }
 
     /** Pinned chats stay at the top of the list, in the order they were pinned. */
@@ -1108,10 +1434,10 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
         }, null);
     }
 
-    /** Asked for in the list of chats: the cross at the end of a row, or a long press on it. */
+    /** Asked for in the list of chats or from the open chat's own menu. */
     private void deleteChat(String id, String name) {
         String shown = name.length() > 60 ? name.substring(0, 60) + "…" : name;
-        confirm("Delete “" + shown + "”? It cannot be brought back.", "Delete", () ->
+        confirm("Delete this chat?", "“" + shown + "” is deleted permanently.", "Delete", true, () ->
                 call("DELETE", "/api/chats/" + id, null, result -> {
                     prefs.setDraft(id, null);
                     if (id.equals(chatId)) newChat();
@@ -1153,6 +1479,10 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
             applyView(view);
             restoreDraft();
             renderChatRows();
+            if (Motion.on()) { // another conversation: it fades in instead of being there from one frame to the next
+                scroll.setAlpha(0f);
+                scroll.animate().alpha(1f).setDuration(Motion.OUT).setInterpolator(Motion.MOVE).start();
+            }
         });
     }
 
@@ -1432,6 +1762,13 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
     void renderAll() {
         String name = chat == null ? "" : chat.optString("title");
         title.setText(name.isEmpty() ? "New chat" : name);
+        freshButton.setVisibility(chatId == null && messages.isEmpty() ? View.GONE : View.VISIBLE);
+        moreButton.setVisibility(chat == null ? View.GONE : View.VISIBLE);
+        // what is new in the conversation that is already open comes in with a short movement
+        boolean same = chatId != null && (chatId.equals(drawnChat) || drawnChat == null && drawnLast == 0);
+        long lastBefore = same ? drawnLast : Long.MAX_VALUE;
+        drawnChat = chatId;
+        drawnLast = 0;
         long lastAssistant = -1;
         for (Msg m : messages) if (!m.isUser()) lastAssistant = m.id;
         Set<Long> keep = new HashSet<>();
@@ -1461,10 +1798,12 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
             } else {
                 view.showFinished(m.id == lastAssistant && live == null);
             }
-            list.addView(view, Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), 0, 0, 0, dp(14)));
+            list.addView(view, Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), 0, 0, 0, dp(4)));
             keep.add(m.id);
+            if (m.id > lastBefore) Motion.enter(view);
+            drawnLast = Math.max(drawnLast, m.id);
             if (m.id == notesAfter) {
-                TextView mark = Ui.action(this, "↑ In notes for the model  ·  Read them");
+                TextView mark = Ui.action(this, "The model reads notes for the part above");
                 mark.setGravity(Gravity.CENTER);
                 mark.setOnClickListener(v -> ContextSheet.notes(this));
                 list.addView(mark, Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), 0, 0, 0, dp(14)));
@@ -1483,9 +1822,12 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
         renderContext();
     }
 
+    private String drawnChat;
+    private long drawnLast = Long.MAX_VALUE;
+
     /** The button that goes to the newest message: there while the reader is somewhere earlier in the conversation. */
     private void paintJump() {
-        jump.setVisibility(scroll.following() || messages.isEmpty() ? View.GONE : View.VISIBLE);
+        Motion.show(jump, !scroll.following() && !messages.isEmpty());
     }
 
     private void paintLive() {
@@ -1507,25 +1849,25 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
         if (l.running != null || l.asking != null) {
             text = ""; // the line for the call says it
         } else if ("compacting".equals(l.phase)) {
-            text = "Making room: writing notes on the earlier messages…";
+            text = "Writing notes on earlier messages…";
         } else if (answering || thinking) {
             text = ""; // the answer is growing, or the thoughts line counts
         } else if (l.searches.length() > 0) {
             text = "Reading the results…";
         } else if (l.onPhone) {
-            text = l.reasoning.length() > 0 ? "" : "loading".equals(l.phase) ? "Loading the model on this phone…"
+            text = l.reasoning.length() > 0 ? "" : "loading".equals(l.phase) ? "Loading the model…"
                     : "prompt".equals(l.phase) ? "Reading the conversation…" : "Starting…";
         } else if (l.reasoning.length() == 0) {
             if ("waking".equals(l.phase)) {
                 text = "Waking the model…";
             } else if ("switching".equals(l.phase)) {
-                text = "Waiting for the model switch to finish…";
+                text = "Switching models…";
             } else if ("prompt".equals(l.phase) && l.total > 0) {
                 text = "Reading the conversation…" + (l.total > 2000 ? " " + Math.round(100.0 * l.done / Math.max(1, l.total)) + "%" : "");
             } else if (status != null && !"ready".equals(state())) {
-                text = "Waiting for the model to be ready…";
+                text = "Waiting for the model…";
             } else if (now - l.since > 4000) {
-                text = "Waiting for the model (it may be busy with another request)…";
+                text = "Waiting for the model, it may be busy…";
             } else {
                 text = "Starting…";
             }
@@ -1561,16 +1903,19 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
     private void renderComposer() {
         boolean writing = live != null;
         sendButton.setImageResource(writing ? R.drawable.ic_stop : R.drawable.ic_send);
-        sendButton.setContentDescription(writing ? "Stop" : "Send");
+        sendButton.setContentDescription(writing ? "Stop the reply" : editing >= 0 ? "Send the edited message" : "Send");
         boolean something = input.getText().toString().trim().length() > 0 || editing < 0 && (!files.isEmpty() || pendingSkill != null);
         boolean usable = writing || !sending && something;
-        sendButton.setAlpha(usable ? 1f : 0.35f);
+        sendButton.setEnabled(usable);
+        if (sendLook != (usable ? writing ? 2 : 1 : 0)) {
+            sendLook = usable ? writing ? 2 : 1 : 0;
+            paintRound(sendButton, usable ? R.color.accent : R.color.surface2, usable ? R.color.on_accent : R.color.muted);
+        }
         // the phone's model takes one message at a time: nothing waits in line behind its reply
         boolean lines = writing && !live.onPhone && !toPhone();
         queueButton.setVisibility(lines && something && editing < 0 ? View.VISIBLE : View.GONE);
         queueButton.setAlpha(sending ? 0.35f : 1f);
-        input.setHint(editing >= 0 ? "Edit your message" : lines ? "Message: sent when the reply is done"
-                : toPhone() ? "Message to the model on this phone" : "Message, or / for commands");
+        input.setHint(editing >= 0 ? "Edit message" : lines ? "Queue a message" : "Message, or / for commands");
         attachButton.setVisibility(editing >= 0 ? View.GONE : View.VISIBLE);
         fileBox.setVisibility(editing >= 0 || files.isEmpty() && pendingSkill == null ? View.GONE : View.VISIBLE);
         renderVoice();
@@ -1580,15 +1925,16 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
     private void renderVoice() {
         Voice voice = app.voice;
         boolean shown = prefs.voiceButton() && editing < 0 && voice.possible();
-        micButton.setVisibility(shown ? View.VISIBLE : View.GONE);
         int state = voice.state();
         boolean listening = state == Voice.LISTENING, reading = state == Voice.IDLE && voice.speaking();
+        // beside Stop there is room for one more button: what was typed can be sent, else it is the microphone's
+        boolean typed = queueButton.getVisibility() == View.VISIBLE && state == Voice.IDLE && !reading;
+        micButton.setVisibility(shown && !typed ? View.VISIBLE : View.GONE);
         int look = listening ? 1 : state == Voice.WRITING ? 2 : reading ? 3 : 0;
         if (look != micLook) {
             micLook = look;
             micButton.setImageResource(reading ? R.drawable.ic_stop : R.drawable.ic_mic);
-            micButton.setColorFilter(Ui.color(this, listening ? R.color.on_accent : reading ? R.color.accent : R.color.muted));
-            micButton.setBackground(listening ? Ui.round(this, Ui.color(this, R.color.accent), 20) : Ui.ripple(this, null, 20));
+            paintRound(micButton, listening ? R.color.accent : reading ? R.color.surface2 : 0, listening ? R.color.on_accent : reading ? R.color.accent : R.color.muted);
             micButton.setAlpha(state == Voice.WRITING ? 0.45f : 1f);
             micButton.setContentDescription(listening ? "Listening. Let go, or tap, to send" : state == Voice.WRITING ? "Writing down what you said. Tap to cancel"
                     : reading ? "Stop reading aloud" : "Hold to talk, or tap and talk");
@@ -1596,6 +1942,7 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
         String line = shown ? voice.line() : null;
         voiceLine.setVisibility(line == null ? View.GONE : View.VISIBLE);
         if (line != null && !line.contentEquals(voiceLine.getText())) voiceLine.setText(line);
+        voiceLine.setClickable(reading);
     }
 
     @Override
@@ -1637,7 +1984,7 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
     /** A touch beside the list of commands puts it away; the touch itself goes where it was going. */
     @Override
     public boolean dispatchTouchEvent(MotionEvent e) {
-        if (e.getActionMasked() == MotionEvent.ACTION_DOWN && slash != null && slash.shown() && !slash.covers(e)) {
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN && slash != null && slash.shown()) {
             int[] at = new int[2];
             composer.getLocationOnScreen(at);
             if (e.getRawY() < at[1]) slash.dismiss();
@@ -1645,56 +1992,45 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
         return super.dispatchTouchEvent(e);
     }
 
+    /** One thing that goes with the next message, or waits to be sent: its words and a cross that takes it back. */
+    private LinearLayout waitingRow(int icon, String text, String more, View extra, String drop, Runnable dropped) {
+        LinearLayout row = Ui.row(this);
+        row.setBackground(Ui.round(this, Ui.color(this, R.color.surface2), 16));
+        row.setPadding(dp(14), 0, 0, 0);
+        row.addView(Ui.icon(this, icon, R.color.muted), Ui.margins(Ui.lp(dp(18), dp(18)), 0, 0, dp(10), 0));
+        TextView name = Ui.text(this, text, 14.5f, R.color.text);
+        Ui.singleLine(name);
+        row.addView(name, Ui.lp(0, Ui.WRAP, 1));
+        if (more != null) row.addView(Ui.text(this, more, 13, R.color.muted), Ui.margins(Ui.lp(Ui.WRAP, Ui.WRAP), dp(8), 0, 0, 0));
+        if (extra != null) row.addView(extra);
+        ImageView cross = Ui.quietIcon(this, R.drawable.ic_close, drop);
+        cross.setOnClickListener(v -> dropped.run());
+        row.addView(cross);
+        return row;
+    }
+
     /** The files waiting to go with the next message, each with a rough size and a way to drop it. */
     private void renderFiles() {
         fileBox.removeAllViews();
         if (pendingSkill != null && editing < 0) {
-            LinearLayout row = Ui.row(this);
-            row.setBackground(Ui.round(this, Ui.color(this, R.color.surface2), 12, Ui.color(this, R.color.border)));
-            row.setPadding(dp(12), dp(2), dp(2), dp(2));
-            TextView name = Ui.text(this, "Skill: " + pendingSkill, 14.5f, R.color.text);
-            Ui.singleLine(name);
-            row.addView(name, Ui.lp(0, Ui.WRAP, 1));
-            TextView what = Ui.text(this, "its instructions go along", 12.5f, R.color.muted);
-            what.setPadding(dp(8), 0, dp(2), 0);
-            row.addView(what);
-            ImageView drop = Ui.iconButton(this, R.drawable.ic_close, "Without the skill");
-            drop.setLayoutParams(Ui.lp(dp(36), dp(36)));
-            drop.setPadding(dp(9), dp(9), dp(9), dp(9));
-            drop.setOnClickListener(v -> {
+            fileBox.addView(waitingRow(R.drawable.ic_skill, pendingSkill, "Skill", null, "Remove the skill", () -> {
                 pendingSkill = null;
                 renderFiles();
-            });
-            row.addView(drop);
-            fileBox.addView(row, Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), 0, 0, 0, dp(4)));
+                renderComposer();
+            }), Rows.gap(this, 4));
         }
         for (Attach file : files) {
-            LinearLayout row = Ui.row(this);
-            row.setBackground(Ui.round(this, Ui.color(this, R.color.surface2), 12, Ui.color(this, R.color.border)));
-            row.setPadding(dp(12), dp(2), dp(2), dp(2));
-            TextView name = Ui.text(this, file.name, 14.5f, R.color.text);
-            Ui.singleLine(name);
-            row.addView(name, Ui.lp(0, Ui.WRAP, 1));
-            TextView size = Ui.text(this, "about " + Ui.shortCount(Math.max(1, file.tokens())) + " tokens", 12.5f, R.color.muted);
-            size.setPadding(dp(8), 0, dp(2), 0);
-            row.addView(size);
-            ImageView drop = Ui.iconButton(this, R.drawable.ic_close, "Remove " + file.name);
-            drop.setLayoutParams(Ui.lp(dp(36), dp(36)));
-            drop.setPadding(dp(9), dp(9), dp(9), dp(9));
-            drop.setOnClickListener(v -> {
+            fileBox.addView(waitingRow(R.drawable.ic_note, file.name, Ui.shortCount(Math.max(1, file.tokens())) + " tokens", null, "Remove " + file.name, () -> {
                 files.remove(file);
                 renderFiles();
                 renderComposer();
-            });
-            row.addView(drop);
-            fileBox.addView(row, Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), 0, 0, 0, dp(4)));
+            }), Rows.gap(this, 4));
         }
         long context = status == null ? 0 : status.optLong("n_ctx", 0);
         long need = Attach.tokens(files);
         if (context > 0 && need > context * 0.8) {
-            TextView warn = Ui.text(this, "These files are about " + Ui.shortCount(need) + " tokens and the model's context is "
-                    + Ui.shortCount(context) + ": they may not fit.", 13, R.color.warn);
-            warn.setPadding(dp(6), dp(2), dp(6), dp(2));
+            TextView warn = Ui.text(this, "The files may not fit: " + Ui.shortCount(need) + " of " + Ui.shortCount(context) + " tokens", 13, R.color.warn);
+            warn.setPadding(dp(8), dp(6), dp(8), dp(2));
             fileBox.addView(warn);
         }
         fileBox.setVisibility(editing >= 0 || files.isEmpty() && pendingSkill == null ? View.GONE : View.VISIBLE);
@@ -1705,8 +2041,8 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
         queueBox.removeAllViews();
         queueBox.setVisibility(queue.length() == 0 ? View.GONE : View.VISIBLE);
         if (queue.length() == 0) return;
-        TextView head = Ui.text(this, live != null ? "Waiting for the reply to finish" : "Not sent yet", 12.5f, R.color.muted);
-        head.setPadding(dp(6), 0, dp(6), dp(4));
+        TextView head = Rows.title(this, live != null ? "Sent after this reply" : "Not sent yet");
+        head.setPadding(dp(14), 0, dp(6), dp(2));
         queueBox.addView(head);
         for (int i = 0; i < queue.length(); i++) {
             JSONObject item = queue.optJSONObject(i);
@@ -1717,40 +2053,26 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
             String text = item.optString("content").trim().replace('\n', ' ');
             if (text.isEmpty()) text = count == 1 ? "1 file" : count + " files";
             else if (count > 0) text += "  (+" + (count == 1 ? "1 file" : count + " files") + ")";
-            LinearLayout row = Ui.row(this);
-            row.setBackground(Ui.round(this, Ui.color(this, R.color.surface2), 12, Ui.color(this, R.color.border)));
-            row.setPadding(dp(12), dp(2), dp(2), dp(2));
-            TextView what = Ui.text(this, text, 14.5f, R.color.text);
-            Ui.singleLine(what);
-            row.addView(what, Ui.lp(0, Ui.WRAP, 1));
+            TextView extra;
             if (item.optBoolean("steer") && live != null) {
-                TextView next = Ui.text(this, "next", 12.5f, R.color.accent);
-                next.setPadding(dp(8), 0, dp(8), 0);
-                row.addView(next);
+                extra = Ui.text(this, "Next", 13, R.color.accent);
             } else {
-                TextView now = Ui.action(this, "Send now");
-                now.setTextColor(Ui.color(this, R.color.accent));
-                now.setOnClickListener(v -> call("POST", "/api/chats/" + chatId + "/queue/" + id + "/now", null, this::applyView, failure -> {
+                extra = Ui.small(this, "Send now", Ui.QUIET);
+                extra.setOnClickListener(v -> call("POST", "/api/chats/" + chatId + "/queue/" + id + "/now", null, this::applyView, failure -> {
                     fail(failure);
                     resync();
                 }));
-                row.addView(now);
             }
-            ImageView drop = Ui.iconButton(this, R.drawable.ic_close, "Do not send");
-            drop.setLayoutParams(Ui.lp(dp(36), dp(36)));
-            drop.setPadding(dp(9), dp(9), dp(9), dp(9));
-            drop.setOnClickListener(v -> call("DELETE", "/api/chats/" + chatId + "/queue/" + id, null, result -> {
+            queueBox.addView(waitingRow(R.drawable.ic_clock, text, null, extra, "Take the message back", () -> call("DELETE", "/api/chats/" + chatId + "/queue/" + id, null, result -> {
                 // back in the box to change it, unless something else is being typed there
                 if (input.getText().toString().trim().isEmpty()) setInput(result.optString("content"));
-                if (count > 0) Ui.toast(this, "Taken back. Its files have to be attached again.");
+                if (count > 0) Ui.toast(this, "Attach the files again to send them.");
                 queue = result.optJSONArray("queue") == null ? new JSONArray() : result.optJSONArray("queue");
                 renderQueue();
             }, failure -> {
                 fail(failure);
                 resync();
-            }));
-            row.addView(drop);
-            queueBox.addView(row, Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), 0, 0, 0, dp(4)));
+            })), Rows.gap(this, 4));
         }
     }
 
@@ -1806,12 +2128,11 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
         boolean withFiles = editing < 0 && (!files.isEmpty() || pendingSkill != null);
         if (text.trim().isEmpty() && !withFiles || sending || live != null && editing >= 0) return false;
         if (live != null && (live.onPhone || toPhone())) {
-            Ui.toast(this, live.onPhone ? "The phone's model is still writing. Stop it, or wait until it is done."
-                    : "Wait until the reply is done, or stop it: the phone's model answers one message at a time.");
+            Ui.toast(this, "Stop the reply first, or wait until it is done.");
             return false;
         }
         if (!toPhone() && needSignIn) {
-            Ui.toast(this, "Sign in to the server first (the model sheet has it), or let the model on this phone answer.");
+            Ui.toast(this, "Sign in to the server, or let this phone answer.");
             return false;
         }
         if (toPhone() && chatId != null && chat == null && !LocalStore.isLocal(chatId)) {
@@ -1826,11 +2147,11 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
             return false;
         }
         if (toPhone() && pendingSkill != null) {
-            Ui.toast(this, "Skills are read by the model on the server. Take the skill off, or send this to the desktop model.");
+            Ui.toast(this, "Skills work with the desktop model only. Remove the skill, or switch to the desktop.");
             return false;
         }
         if (!toPhone() && LocalStore.isLocal(chatId) && editing >= 0) {
-            Ui.toast(this, "This chat is kept on the phone. Edit it with the phone's model, or send a new message to move it to the server.");
+            Ui.toast(this, "This chat is kept on the phone. Switch to the phone's model to edit it.");
             return false;
         }
         sending = true;
@@ -1960,7 +2281,7 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
                 if (!alive()) return;
                 renderComposer();
                 if (spoken) keepWords(draft);
-                Ui.toast(this, failure.status == 0 ? "The server cannot be reached, so the desktop model cannot go on with this chat. The phone's model can."
+                Ui.toast(this, failure.status == 0 ? "No connection to the server. The phone's model can go on with this chat."
                         : failure.getMessage());
             });
             return;
@@ -2053,7 +2374,7 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
     void setInstructions(String text) {
         ensureChat(() -> call("PATCH", "/api/chats/" + chatId, Api.json("system_prompt", text), result -> {
             chatChanged(result.optJSONObject("chat"));
-            Ui.toast(this, text == null ? "This chat uses the general instructions again." : "Instructions set for this chat.");
+            Ui.toast(this, text == null ? "Instructions removed from this chat" : "Instructions saved for this chat");
         }, null), () -> {});
     }
 
@@ -2103,12 +2424,12 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
     public void regenerate() {
         if (live != null || sending || chatId == null) return;
         if (!toPhone() && needSignIn) {
-            Ui.toast(this, "Sign in to the server first (the model sheet has it), or let the model on this phone answer.");
+            Ui.toast(this, "Sign in to the server, or let this phone answer.");
             return;
         }
         if (toPhone() && chat == null) return;
         if (!toPhone() && LocalStore.isLocal(chatId)) {
-            Ui.toast(this, "This chat is kept on the phone. The phone's model can answer again; a new message moves the chat to the server.");
+            Ui.toast(this, "This chat is kept on the phone. Switch to the phone's model to redo the reply.");
             return;
         }
         sending = true;
@@ -2137,6 +2458,7 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
             Ui.toast(this, "Stop the reply first.");
             return;
         }
+        if (editing < 0) beforeEdit = input.getText().toString();
         editing = message.id;
         editingFiles = message.fileNames.length;
         input.setText(message.content);
@@ -2149,7 +2471,8 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
 
     private void cancelEdit() {
         editing = -1;
-        input.setText("");
+        setInput(beforeEdit); // what was being typed before comes back
+        beforeEdit = "";
         renderNotice();
         renderComposer();
     }
@@ -2166,7 +2489,7 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
         return value;
     }
 
-    private String currentEffort() {
+    String currentEffort() {
         if (chat == null) return prefs.effort();
         String value = Api.str(chat, "effort");
         return value == null ? "" : value;
@@ -2174,7 +2497,10 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
 
     private void renderEffort() {
         // the phone's model has thinking on or off (its template's switch), not the levels of the server's model
-        effortView.setText("Thinking: " + (toPhone() ? app.phone.thinking() ? "On" : "Off" : effortLabel(currentEffort())) + "  ▾");
+        String value = toPhone() ? app.phone.thinking() ? "" : "none" : currentEffort();
+        boolean off = "none".equals(value);
+        Ui.paintChip(effortView, off ? "No thinking" : value.isEmpty() ? "Thinking" : effortLabel(value), !off && !value.isEmpty(),
+                "Thinking: " + (toPhone() ? off ? "Off" : "On" : effortLabel(value)) + ". Change");
     }
 
     /** The thinking levels to offer: "" (the model's default), what the model knows, and "none" (off). */
@@ -2244,11 +2570,10 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
             for (String[] tool : Phone.TOOLS) {
                 if ("off".equals(app.phone.toolMode(tool[0]))) continue;
                 on++;
-                one = "time".equals(tool[0]) ? "clock" : "desktop".equals(tool[0]) ? "desktop" : tool[0];
+                one = tool[1];
             }
             toolsView.setVisibility(View.VISIBLE);
-            toolsView.setText("Tools: " + (on == 0 ? "off" : on == 1 ? one : on + " on") + "  ▾");
-            toolsView.setTextColor(Ui.color(this, on == 0 ? R.color.muted : R.color.accent));
+            paintTools(on, one);
             return;
         }
         int on = 0;
@@ -2257,12 +2582,14 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
             JSONObject source = sources.optJSONObject(i);
             if (source == null || "off".equals(toolMode(source.optString("key")))) continue;
             on++;
-            one = "web".equals(source.optString("kind")) ? "web" : "code".equals(source.optString("kind")) ? "code"
-                    : source.optString("label").toLowerCase(java.util.Locale.ROOT);
+            one = source.optString("label");
         }
         toolsView.setVisibility(sources.length() > 0 ? View.VISIBLE : View.GONE);
-        toolsView.setText("Tools: " + (on == 0 ? "off" : on == 1 ? one : on + " on") + "  ▾");
-        toolsView.setTextColor(Ui.color(this, on == 0 ? R.color.muted : R.color.accent));
+        paintTools(on, one);
+    }
+
+    private void paintTools(int on, String one) {
+        Ui.paintChip(toolsView, on == 0 ? "Tools" : on == 1 ? "1 tool" : on + " tools", on > 0, "Tools: " + (on == 0 ? "all off" : on == 1 ? one + " on" : on + " on") + ". Change");
     }
 
     /** Sets one source for the open chat (or the one about to start). {@code done} runs when the server has it. */
@@ -2328,9 +2655,9 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
             Ui.toast(this, "Web search is turned off on the server.");
             return;
         }
-        String said = "off".equals(mode) ? "Web search is off for this chat."
-                : "ask".equals(mode) ? "The model can ask to search the web in this chat. Nothing is searched until you allow it."
-                : "The model can search the web in this chat without asking. What it searches for goes to " + webServiceName() + ".";
+        String said = "off".equals(mode) ? "Web search is off in this chat"
+                : "ask".equals(mode) ? "The model asks you before each web search"
+                : "Web search is allowed in this chat";
         setTool("web", "auto".equals(mode) ? "allow" : mode, () -> Ui.toast(this, said));
     }
 
@@ -2415,39 +2742,30 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == REQ_MIC) {
             boolean given = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
-            Ui.toast(this, given ? "The microphone can be used now. Hold it and talk."
-                    : "Without Android's microphone permission nothing can be heard. It is in Android's settings for this app.");
+            Ui.toast(this, given ? "Hold the microphone and talk"
+                    : "Allow the microphone for this app in Android's settings to talk.");
             return;
         }
         if (!Where.permissionAnswered(requestCode)) PhoneActions.permissionAnswered(requestCode);
     }
 
     void effortMenu() {
+        Menu menu = new Menu(this).title("Thinking level");
         if (toPhone()) {
             boolean on = app.phone.thinking();
-            PopupMenu menu = new PopupMenu(this, effortView);
-            menu.getMenu().add(0, 0, 0, "Off" + (on ? "" : "  ✓"));
-            menu.getMenu().add(0, 1, 1, "On: the model thinks before it answers" + (on ? "  ✓" : ""));
-            menu.setOnMenuItemClickListener(item -> {
-                app.phone.setThinking(item.getItemId() == 1);
-                renderEffort();
-                return true;
-            });
-            menu.show();
-            return;
+            menu.pick("Off", "Answers sooner", !on, () -> thinkOnPhone(false)).pick("On", "Thinks before it answers", on, () -> thinkOnPhone(true));
+        } else {
+            List<String> values = effortValues();
+            String current = currentEffort();
+            if (!values.contains(current)) values.add(current);
+            for (String value : values) menu.pick(value.isEmpty() ? "Default" : effortLabel(value), value.isEmpty() ? "The model's own setting" : null, value.equals(current), () -> setEffort(value));
         }
-        List<String> values = effortValues();
-        String current = currentEffort();
-        if (!values.contains(current)) values.add(current);
-        PopupMenu menu = new PopupMenu(this, effortView);
-        for (int i = 0; i < values.size(); i++) {
-            menu.getMenu().add(0, i, i, effortLabel(values.get(i)) + (values.get(i).equals(current) ? "  ✓" : ""));
-        }
-        menu.setOnMenuItemClickListener(item -> {
-            setEffort(values.get(item.getItemId()));
-            return true;
-        });
-        menu.show();
+        menu.show(effortView, false);
+    }
+
+    private void thinkOnPhone(boolean on) {
+        app.phone.setThinking(on);
+        renderEffort();
     }
 
     private void renderContext() {
@@ -2460,18 +2778,23 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
         }
         long total = phone ? app.phone.window : status == null ? 0 : status.optLong("n_ctx", 0);
         if (total == 0 && stats != null) total = stats.optLong("n_ctx", 0);
+        contextView.setVisibility(!compacting && (total == 0 || stats == null) ? View.GONE : View.VISIBLE);
         if (compacting) {
-            contextView.setText("Writing notes…");
-        } else if (total == 0) {
-            contextView.setText("");
-        } else if (stats == null) {
-            contextView.setText(Ui.shortCount(total) + " context");
-        } else {
+            contextRing.setVisibility(View.GONE);
+            contextText.setText("Writing notes…");
+            contextText.setVisibility(View.VISIBLE);
+            contextView.setContentDescription("The model is writing notes on earlier messages");
+        } else if (total > 0 && stats != null) {
             long used = stats.optLong("prompt_tokens", 0) + stats.optLong("completion_tokens", 0);
             JSONObject notes = chat == null ? null : chat.optJSONObject("compaction");
             // notes written since that reply: its numbers are from before them
             if (notes != null && notes.optLong("upto") != stats.optLong("notes_upto") && notes.optLong("after") > 0) used = notes.optLong("after");
-            contextView.setText(Math.min(100, Math.round(100.0 * used / total)) + "% of " + Ui.shortCount(total) + " context");
+            long percent = Math.min(100, Math.round(100.0 * used / total));
+            contextRing.setVisibility(View.VISIBLE);
+            contextRing.set(used / (float) total);
+            contextText.setText(percent + "%");
+            contextText.setVisibility(percent >= 70 ? View.VISIBLE : View.GONE); // the ring says enough until it gets tight
+            contextView.setContentDescription("Context " + percent + " percent full of " + Ui.count(total) + " tokens. Details");
         }
     }
 
@@ -2504,9 +2827,9 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
     /** What a switch is doing right now, for the line under the notice and the model sheet. */
     static String switchPhase(JSONObject job) {
         switch (job.optString("phase")) {
-            case "stopping": return "stopping the model that runs now";
-            case "restoring": return "it did not start, going back to the model that ran before";
-            default: return "loading it into graphics memory";
+            case "stopping": return "stopping the current model";
+            case "restoring": return "it did not start, going back";
+            default: return "loading";
         }
     }
 
@@ -2611,7 +2934,7 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
         PhoneModels.Entry model = phone.models.active();
         if (!phone.available() || model == null) return alone ? "Phone: no model" : "phone, no model";
         if (phone.loading != null) return alone ? "Phone: loading…" : "phone, loading…";
-        return (alone ? "Phone · " : "phone, ") + model.name + (phone.loaded() ? "" : alone ? " · not loaded" : ", not loaded");
+        return (alone ? "Phone · " : "phone, ") + model.name;
     }
 
     /** Says to the phone's model what the server can do for it right now: its two tools that need the server. */
@@ -2631,45 +2954,29 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
         int color = !reachable || status == null || "down".equals(state) || asleep() ? R.color.muted : "ready".equals(state) ? R.color.ok : R.color.warn;
         if (toPhone()) color = app.phone.loading != null ? R.color.warn : app.phone.loaded() ? R.color.ok : R.color.muted;
         else if (needSignIn) color = R.color.muted;
-        chipDot.setBackground(Ui.round(this, Ui.color(this, color), 4));
-        footDot.setBackground(Ui.round(this, Ui.color(this, color), 4));
+        stateDot.setBackground(Ui.round(this, Ui.color(this, color), 4));
     }
 
     private void renderStatus() {
         tellPhone();
         paintDots();
-        chipText.setText(stateText(true));
-        ((View) chipText.getParent()).setContentDescription("Model: " + stateText(false) + ". Start, switch or stop it.");
-        footModel.setText("Model: " + stateText(false));
-        String state = state();
-        if (toPhone()) {
-            PhoneModels.Entry model = app.phone.models.active();
-            emptySub.setText(!app.phone.available() ? LocalLlama.problem()
-                    : model == null ? "No model is on this phone yet."
-                    : model.name + " answers on this phone. " + (app.phone.loaded() ? "It is loaded." : "Your message loads it, which takes a moment.")
-                    + " Nothing leaves the phone unless a tool you allow asks your server.");
-        } else if (needSignIn) {
-            emptySub.setText("Not signed in to the server. The model on this phone works without it.");
-        } else if (!reachable) {
-            emptySub.setText("The server cannot be reached right now.");
-        } else if ("ready".equals(state)) {
-            String mode = Api.str(status, "mode");
-            long context = status.optLong("n_ctx", 0);
-            String label = activeModel();
-            emptySub.setText((label != null ? label + " is " : "The model is ") + (asleep() ? "asleep" : "running") + (mode != null ? " in " + mode + " mode" : "")
-                    + (context > 0 ? " with " + Ui.count(context) + " tokens of context" : "") + "."
-                    + (asleep() ? " Your message wakes it, which takes a moment." : ""));
-        } else if ("down".equals(state)) {
-            emptySub.setText("The model is not running.");
-        } else {
-            emptySub.setText(status == null ? "" : "The model is getting ready.");
-        }
+        stateLine.setText(stateText(true));
+        ((View) title.getParent()).setContentDescription(title.getText() + ". Model: " + stateText(false) + ". Change the model");
+        String state = state(), why = "";
+        // said only when something stands in the way; what runs is in the top bar
+        if (toPhone()) why = !app.phone.available() ? LocalLlama.problem() : app.phone.models.active() == null ? "No model on this phone yet" : "";
+        else if (needSignIn) why = "Not signed in to the server";
+        else if (!reachable) why = "No connection to the server";
+        else if ("down".equals(state)) why = "The model is off";
+        else if (status != null && !"ready".equals(state)) why = "The model is getting ready…";
+        emptySub.setText(why);
+        emptySub.setVisibility(why.isEmpty() ? View.GONE : View.VISIBLE);
         // the one place a model is started from is its sheet: here, and behind the state in the top bar
         boolean startable = reachable && "down".equals(state) && status.optBoolean("control");
-        emptyStart.setText(models() != null ? "Start a model…" : "Start the model…");
+        emptyStart.setText(models() != null ? "Start a model" : "Start the model");
         if (toPhone()) {
             startable = app.phone.available() && app.phone.models.active() == null;
-            emptyStart.setText("Get a model…");
+            emptyStart.setText("Get a model");
         } else if (needSignIn) {
             startable = false;
         }
@@ -2681,53 +2988,54 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
     }
 
     private void renderNotice() {
-        notice.removeAllViews();
         String text = null;
         LinearLayout buttons = Ui.row(this);
         String state = state();
         JSONObject job = status == null ? null : status.optJSONObject("job");
         // a model that is simply off has no notice: the top bar says so, and its sheet is where one is started
         if (editing >= 0) {
-            text = "Editing an earlier message. Sending replaces it and everything after it."
-                    + (editingFiles > 0 ? (editingFiles == 1 ? " Its attached file stays." : " Its " + editingFiles + " attached files stay.") : "");
-            buttons.addView(noticeButton("Cancel", this::cancelEdit));
+            text = "Editing replaces this message and everything after it"
+                    + (editingFiles > 0 ? (editingFiles == 1 ? ". Its file stays" : ". Its " + editingFiles + " files stay") : "");
+            buttons.addView(noticeButton("Cancel edit", this::cancelEdit));
         } else if (needSignIn && !toPhone()) {
-            text = "Not signed in to the server, so the desktop model cannot answer. The model on this phone can.";
+            text = "Not signed in to the server";
             buttons.addView(noticeButton("Sign in", () -> openSetup(null)));
-            buttons.addView(noticeButton("Use the phone's model", () -> setTarget(true)));
+            buttons.addView(noticeButton("Use this phone", () -> setTarget(true)));
         } else if (toPhone()) {
             text = null; // the server's model is not the one that answers: what it is doing is in its sheet
         } else if ("starting".equals(state) && job != null) {
             String label = models() == null ? null : Api.str(job, "label");
             text = label != null
-                    ? ("switch".equals(job.optString("action")) ? "Switching to " : "Starting ") + label + ": " + switchPhase(job) + "… " + Ui.seconds(job.optDouble("age", 0))
-                    : "Starting the model (" + job.optString("mode") + ")… " + Ui.seconds(job.optDouble("age", 0));
+                    ? ("switch".equals(job.optString("action")) ? "Switching to " : "Starting ") + label + " · " + switchPhase(job) + " · " + Ui.seconds(job.optDouble("age", 0))
+                    : "Starting the model · " + Ui.seconds(job.optDouble("age", 0));
         } else if (("ready".equals(state) || "down".equals(state)) && failedSwitch() != null) {
             JSONObject failed = failedSwitch();
             String back = Api.str(failed, "fell_back");
             text = failed.optString("error") + "." + (back != null ? " " + modelLabel(back) + " is running again." : "");
-            buttons.addView(noticeButton("What went wrong?", () -> Sheets.model(this)));
-            buttons.addView(noticeButton("OK", () -> {
+            buttons.addView(noticeButton("See details", () -> Sheets.model(this)));
+            buttons.addView(noticeButton("Dismiss", () -> {
                 dismissedSwitch = failed.optDouble("started", 0);
                 renderNotice();
             }));
         }
+        if (java.util.Objects.equals(text, noticeShown)) return; // drawn already: a tap on its buttons is not lost
+        if (noticeShown == null || text == null) Motion.change(main);
+        noticeShown = text;
+        notice.removeAllViews();
         notice.setVisibility(text == null ? View.GONE : View.VISIBLE);
         if (text == null) return;
-        notice.addView(Ui.text(this, text, 14.5f, R.color.text));
+        TextView said = Ui.text(this, text, 14.5f, R.color.text);
+        said.setPadding(0, dp(7), dp(8), dp(7));
+        notice.addView(said);
         if ("starting".equals(state) && job != null) {
-            notice.addView(Ui.bar(this, switchShare(job)), Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), 0, dp(8), 0, 0));
+            notice.addView(Ui.bar(this, switchShare(job)), Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), 0, 0, dp(8), dp(8)));
         }
-        if (buttons.getChildCount() > 0) notice.addView(buttons, Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), 0, dp(8), 0, 0));
+        if (buttons.getChildCount() > 0) notice.addView(buttons, Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), -dp(14), -dp(6), 0, 0));
     }
 
     private TextView noticeButton(String label, Runnable action) {
-        TextView button = Ui.button(this, label, Ui.PLAIN);
-        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        button.setPadding(dp(12), dp(8), dp(12), dp(8));
-        button.setBackground(Ui.ripple(this, Ui.round(this, Ui.color(this, R.color.surface), 10, Ui.color(this, R.color.border)), 10));
+        TextView button = Ui.small(this, label, Ui.QUIET);
         button.setOnClickListener(v -> action.run());
-        button.setLayoutParams(Ui.margins(Ui.lp(Ui.WRAP, Ui.WRAP), 0, 0, dp(8), 0));
         return button;
     }
 
@@ -2738,7 +3046,7 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
             pollSoon();
         }, null);
         if (running) {
-            confirm("Switch the model to " + mode + " mode? This stops the running model first, including anything it is answering right now on this phone or at the desk.", "Switch", go);
+            confirm("Switch to " + mode + " mode?", "The model restarts. Any reply it is writing stops, here and at the desk.", "Switch", false, go);
         } else {
             go.run();
         }
@@ -2757,14 +3065,14 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
             pollSoon();
         }, null);
         if (running) {
-            confirm("Switch to " + what + "? The model that runs now is stopped first, including anything it is answering right now on this phone or at the desk. Loading takes about half a minute to a minute.", "Switch", go);
+            confirm("Switch to " + what + "?", "The current model stops, with any reply it is writing here or at the desk. Loading takes up to a minute.", "Switch", false, go);
         } else {
             go.run();
         }
     }
 
     void stopModel() {
-        confirm("Stop the model? Anything it is answering right now, on this phone or at the desk, ends.", "Stop the model",
+        confirm("Stop the model?", "Any reply it is writing stops, here and at the desk.", "Stop", true,
                 () -> call("POST", "/api/model/stop", null, result -> {
                     setStatus(result);
                     pollSoon();
@@ -2773,23 +3081,33 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
 
     // ---------------------------------------------------------------------------------------------
     // drawer
-    private void openDrawer() {
+    /** Makes the drawer visible where it is, for a movement that follows. */
+    private void readyDrawer() {
         hideKeyboard();
         refreshChats();
-        drawerOpen = true;
         drawer.setVisibility(View.VISIBLE);
         scrim.setVisibility(View.VISIBLE);
-        drawer.animate().translationX(0).setDuration(170).withEndAction(null).start();
-        scrim.animate().alpha(1).setDuration(170).withEndAction(null).start();
+    }
+
+    private void openDrawer() {
+        if (drawer.getVisibility() != View.VISIBLE) readyDrawer();
+        drawerOpen = true;
+        main.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS); // behind the drawer
+        drawer.animate().translationX(0).setDuration(Motion.IN).setInterpolator(Motion.ARRIVE).withEndAction(null).start();
+        scrim.animate().alpha(1).setDuration(Motion.IN).setInterpolator(Motion.MOVE).withEndAction(null).start();
     }
 
     private void closeDrawer() {
         if (!drawerOpen) return;
         drawerOpen = false;
-        drawer.animate().translationX(-drawerWidth()).setDuration(150).withEndAction(() -> {
-            if (!drawerOpen) drawer.setVisibility(View.GONE);
+        hideKeyboard();
+        main.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+        drawer.animate().translationX(-drawerWidth()).setDuration(Motion.OUT).setInterpolator(Motion.LEAVE).withEndAction(() -> {
+            if (drawerOpen) return;
+            drawer.setVisibility(View.GONE);
+            if (chatSearch.length() > 0) chatSearch.setText("");
         }).start();
-        scrim.animate().alpha(0).setDuration(150).withEndAction(() -> {
+        scrim.animate().alpha(0).setDuration(Motion.OUT).setInterpolator(Motion.MOVE).withEndAction(() -> {
             if (!drawerOpen) scrim.setVisibility(View.GONE);
         }).start();
     }
@@ -2813,11 +3131,11 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
     /** Has the model write notes on the older part of the chat now. {@code focus}: what they should attend to. */
     void compact(String focus) {
         if (chatId == null || messages.size() < 3) {
-            Ui.toast(this, "There is nothing to write notes on yet.");
+            Ui.toast(this, "The chat is still too short for notes.");
             return;
         }
         if (live != null || sending || compacting) {
-            Ui.toast(this, "Wait until the reply is finished.");
+            Ui.toast(this, "Wait until the reply is done.");
             return;
         }
         JSONObject body = new JSONObject();
@@ -2854,8 +3172,8 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
                     if (live == null && !sending) applyView(view);
                     else renderContext();
                     if (error != null) Ui.toast(this, error);
-                    else if (notes != null) Ui.toast(this, "Notes written: " + Ui.count(notes.optLong("before")) + " → "
-                            + Ui.count(notes.optLong("after")) + " tokens.");
+                    else if (notes != null) Ui.toast(this, "Notes written: " + Ui.shortCount(notes.optLong("before")) + " → "
+                            + Ui.shortCount(notes.optLong("after")) + " tokens");
                 }
             }, failure -> {
                 compacting = false;

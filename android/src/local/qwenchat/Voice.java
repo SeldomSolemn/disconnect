@@ -145,11 +145,11 @@ final class Voice {
     String line() {
         if (state == LISTENING) {
             Take t = take;
-            return t != null && t.auto ? "Listening… it is sent when you stop talking" : "Listening… let go to send";
+            return t != null && t.auto ? "Listening… stop talking to send" : "Listening… let go to send";
         }
-        if (state == WRITING) return "Writing down what you said…";
+        if (state == WRITING) return "Turning speech into text…";
         synchronized (lock) {
-            if (talking) return paused ? "Reading aloud is paused while the model asks you something" : "Reading the answer aloud · tap to stop";
+            if (talking) return paused ? "Reading paused until you answer" : "Reading aloud · tap to stop";
         }
         return note;
     }

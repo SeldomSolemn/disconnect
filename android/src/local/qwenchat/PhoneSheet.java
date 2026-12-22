@@ -1,11 +1,9 @@
 package local.qwenchat;
 
 import android.app.Dialog;
-import android.graphics.Typeface;
-import android.view.Gravity;
 import android.view.View;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.PopupMenu;
 import android.widget.TextView;
 
 import org.json.JSONArray;
@@ -101,55 +99,7 @@ final class PhoneSheet {
     }
 
     private static LinearLayout.LayoutParams gap(MainActivity a, int topDp) {
-        return Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), 0, Ui.dp(a, topDp), 0, 0);
-    }
-
-    private static LinearLayout.LayoutParams after(MainActivity a) {
-        return Ui.margins(Ui.lp(Ui.WRAP, Ui.WRAP), Ui.dp(a, 8), 0, 0, 0);
-    }
-
-    private static TextView small(MainActivity a, String label, int kind) {
-        TextView button = Ui.button(a, label, kind);
-        button.setTextSize(14);
-        button.setPadding(Ui.dp(a, 12), Ui.dp(a, 8), Ui.dp(a, 12), Ui.dp(a, 8));
-        return button;
-    }
-
-    private static void enable(View view, boolean on) {
-        view.setEnabled(on);
-        view.setAlpha(on ? 1f : 0.45f);
-    }
-
-    /** The name over a group of rows, such as "Installed". */
-    private static TextView group(MainActivity a, String label) {
-        TextView t = Ui.text(a, label, 13, R.color.muted);
-        t.setTypeface(Typeface.DEFAULT_BOLD);
-        return t;
-    }
-
-    /** A model's name in bold over a muted second line, the words of a row. */
-    private static LinearLayout words(MainActivity a, String name, String second) {
-        LinearLayout words = Ui.column(a);
-        TextView title = Ui.text(a, name, 15, R.color.text);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        words.addView(title);
-        if (!second.isEmpty()) words.addView(Ui.text(a, second, 13, R.color.muted), gap(a, 1));
-        return words;
-    }
-
-    /** One of several choices side by side, the chosen one filled. */
-    private static TextView choice(MainActivity a, LinearLayout row, String label, boolean chosen) {
-        TextView option = Ui.text(a, label, 14.5f, chosen ? R.color.on_accent : R.color.text);
-        option.setGravity(Gravity.CENTER);
-        option.setPadding(Ui.dp(a, 10), Ui.dp(a, 9), Ui.dp(a, 10), Ui.dp(a, 9));
-        option.setBackground(Ui.ripple(a, chosen ? Ui.round(a, Ui.color(a, R.color.accent), 10)
-                : Ui.round(a, Ui.color(a, R.color.surface2), 10, Ui.color(a, R.color.border)), 10));
-        if (chosen) option.setTypeface(Typeface.DEFAULT_BOLD);
-        option.setClickable(true);
-        LinearLayout.LayoutParams lp = Ui.lp(0, Ui.WRAP, 1);
-        if (row.getChildCount() > 0) lp.leftMargin = Ui.dp(a, 6);
-        row.addView(option, lp);
-        return option;
+        return Rows.gap(a, topDp);
     }
 
     private static String progress(PhoneModels.Transfer t) {
@@ -161,22 +111,22 @@ final class PhoneSheet {
     /** Opens or closes Details in place: the full figures of {@link #engine}. */
     private static void details(Shown shown) {
         if (shown.detailsToggle == null || shown.engine == null) return;
-        shown.detailsToggle.setText(shown.details ? "Details ▾" : "Details ▸");
+        shown.detailsToggle.setText(shown.details ? "Hide details" : "Show details");
         shown.detailsToggle.setContentDescription(shown.details ? "Hide how the model computes on this phone" : "Show how the model computes on this phone");
         shown.engine.setVisibility(shown.details ? View.VISIBLE : View.GONE);
     }
 
-    private static TextView delete(MainActivity a, PhoneModels.Entry e) {
+    /** The dots at the end of a model's row: what is not needed every day, such as deleting it. */
+    private static ImageView more(MainActivity a, PhoneModels.Entry e) {
         Phone phone = a.app.phone;
         PhoneModels models = phone.models;
-        TextView delete = small(a, "Delete", Ui.DANGER);
-        delete.setContentDescription("Delete " + e.name + " from this phone");
-        delete.setOnClickListener(v -> a.confirm("Delete " + e.name + " from this phone? " + Ui.bytes(models.file(e).length())
-                + " become free. The chats stay.", "Delete", () -> {
-            if (e.id.equals(phone.loadedId)) phone.unload();
-            models.delete(e);
-        }));
-        return delete;
+        ImageView more = Ui.quietIcon(a, R.drawable.ic_more, "More for " + e.name);
+        more.setOnClickListener(v -> new Menu(a).add(R.drawable.ic_delete, "Delete from this phone", true, () ->
+                a.confirm("Delete " + e.name + "?", "This frees " + Ui.bytes(models.file(e).length()) + ". Your chats stay.", "Delete", true, () -> {
+                    if (e.id.equals(phone.loadedId)) phone.unload();
+                    models.delete(e);
+                })).show(more, true));
+        return more;
     }
 
     /**
@@ -229,307 +179,258 @@ final class PhoneSheet {
         box.removeAllViews();
 
         if (!engine) {
-            box.addView(Ui.text(a, LocalLlama.problem(), 13.5f, R.color.muted), gap(a, 4));
+            box.addView(Ui.text(a, LocalLlama.problem(), 15, R.color.muted), gap(a, 4));
             return;
         }
 
         // the files that are here, the one that is used first and with its controls
-        box.addView(group(a, "Installed"), gap(a, 4));
-        if (installed.isEmpty()) box.addView(Ui.text(a, "No model on this phone yet.", 13.5f, R.color.muted), gap(a, 6));
-        if (active == null && phone.loadError != null) box.addView(Ui.text(a, phone.loadError, 13.5f, R.color.danger), gap(a, 6));
-        List<PhoneModels.Entry> order = new ArrayList<>();
-        if (active != null) order.add(active);
-        for (PhoneModels.Entry e : installed) if (active == null || !e.id.equals(active.id)) order.add(e);
-        for (PhoneModels.Entry e : order) {
-            if (e == active) {
-                box.addView(card(a, box, shown, e, info, loaded), gap(a, 8));
-                continue;
+        if (active == null && phone.loadError != null) box.addView(Ui.text(a, phone.loadError, 14, R.color.danger), gap(a, 6));
+        if (!installed.isEmpty()) {
+            List<PhoneModels.Entry> order = new ArrayList<>();
+            if (active != null) order.add(active);
+            for (PhoneModels.Entry e : installed) if (active == null || !e.id.equals(active.id)) order.add(e);
+            LinearLayout card = Rows.card(a);
+            for (PhoneModels.Entry e : order) {
+                boolean on = e == active;
+                String size = Ui.bytes(models.file(e).length()) + (e.imported ? " · imported" : "");
+                String state = !on ? size : phone.loading != null ? "Loading…" : loaded ? summary(info) : size + " · loads with your next message";
+                LinearLayout row = Rows.radio(a, e.name, state, on, () -> {
+                    if (on || phone.busy()) return;
+                    models.setActive(e.id);
+                    if (phone.loaded()) phone.unload(); // the other one is loaded by the next message
+                    a.phoneChanged();
+                });
+                if (on && loaded && phone.loading == null) shown.summary = (TextView) ((LinearLayout) row.getChildAt(1)).getChildAt(1);
+                row.setPadding(Ui.dp(a, 16), Ui.dp(a, 6), Ui.dp(a, 2), Ui.dp(a, 6));
+                row.addView(more(a, e));
+                Rows.add(card, row);
+                if (on) controls(a, box, card, shown, e, info, loaded);
             }
-            LinearLayout row = Ui.row(a);
-            row.addView(words(a, e.name, Ui.bytes(models.file(e).length()) + (e.imported ? " · imported" : "")), Ui.lp(0, Ui.WRAP, 1));
-            TextView use = small(a, "Use", Ui.PLAIN);
-            use.setContentDescription("Use " + e.name);
-            enable(use, !phone.busy());
-            // the whole row does what Use does, so that the small button need not be hit; Delete stays its own button,
-            // and a button that is tapped takes the tap itself
-            View.OnClickListener select = v -> {
-                models.setActive(e.id);
-                if (phone.loaded()) phone.unload(); // the other one is loaded by the next message
-                a.phoneChanged();
-            };
-            use.setOnClickListener(select);
-            row.setOnClickListener(select);
-            row.setClickable(!phone.busy());
-            row.setContentDescription("Use " + e.name);
-            row.setBackground(Ui.ripple(a, null, 10));
-            row.setPadding(Ui.dp(a, 13), Ui.dp(a, 6), Ui.dp(a, 13), Ui.dp(a, 6));
-            row.addView(use, after(a));
-            row.addView(delete(a, e), after(a));
-            LinearLayout.LayoutParams lp = gap(a, 6);
-            box.addView(row, lp);
+            box.addView(card, gap(a, 4));
         }
 
         // a file on its way
         if (transfer != null) {
             LinearLayout head = Ui.row(a);
-            head.addView(words(a, transfer.name, ""), Ui.lp(0, Ui.WRAP, 1));
+            head.addView(Rows.words(a, transfer.name, ""), Ui.lp(0, Ui.WRAP, 1));
             boolean copying = "copying".equals(transfer.phase);
-            TextView stop = small(a, copying ? "Cancel" : "Pause", Ui.PLAIN);
+            TextView stop = Ui.small(a, copying ? "Cancel" : "Pause", Ui.PLAIN);
             stop.setContentDescription((copying ? "Cancel copying " : "Pause the download of ") + transfer.name);
             stop.setOnClickListener(v -> models.cancel());
-            head.addView(stop, after(a));
+            head.addView(stop);
             box.addView(head, gap(a, 14));
-            shown.progressText = Ui.text(a, progress(transfer), 13, R.color.muted);
-            box.addView(shown.progressText, gap(a, 2));
+            shown.progressText = Ui.text(a, progress(transfer), 13.5f, R.color.muted);
+            box.addView(shown.progressText, gap(a, 0));
             shown.progressBar = Ui.column(a);
             if (transfer.total > 0) shown.progressBar.addView(Ui.bar(a, transfer.done / (float) transfer.total), Ui.lp(Ui.MATCH, Ui.WRAP));
             box.addView(shown.progressBar, gap(a, 6));
         }
-        if (models.problem != null) box.addView(Ui.text(a, models.problem, 13.5f, R.color.danger), gap(a, 10));
+        if (models.problem != null) box.addView(Ui.text(a, models.problem, 14, R.color.danger), gap(a, 10));
 
         // what the server has
-        List<PhoneModels.Entry> more = new ArrayList<>();
+        LinearLayout get = Rows.card(a);
         for (PhoneModels.Entry e : offered) {
-            if (models.installed(e.id) == null && !(transfer != null && transfer.id.equals(e.id))) more.add(e);
-        }
-        String none = null;
-        if (more.isEmpty() && installed.isEmpty() && transfer == null) {
-            none = models.listProblem != null ? models.listProblem
-                    : a.serverKnown() ? "The server offers no model for the phone yet." : "The server's list of models is not in yet.";
-        } else if (models.listProblem != null && a.serverKnown()) {
-            none = models.listProblem;
-        }
-        if (!more.isEmpty() || none != null) box.addView(group(a, "Available"), gap(a, 20));
-        for (PhoneModels.Entry e : more) {
+            if (models.installed(e.id) != null || transfer != null && transfer.id.equals(e.id)) continue;
             long have = models.partial(e);
-            String state = e.error != null ? e.error : e.sha256.isEmpty() ? "the server is still working out its checksum" : have > 0 ? Ui.bytes(have) + " downloaded so far" : "";
-            LinearLayout row = Ui.row(a);
-            LinearLayout words = Ui.column(a);
-            TextView name = Ui.text(a, e.name, 15, R.color.text);
-            name.setTypeface(Typeface.DEFAULT_BOLD);
-            words.addView(name);
-            words.addView(Ui.text(a, Ui.bytes(e.size) + (state.isEmpty() ? "" : " · " + state), 13, e.error != null ? R.color.warn : R.color.muted), gap(a, 1));
-            row.addView(words, Ui.lp(0, Ui.WRAP, 1));
+            String note = models.memoryNote(e), state = Ui.bytes(e.size) + (e.sha256.isEmpty() ? " · being checked by the server" : have > 0 ? " · " + Ui.bytes(have) + " done" : "");
+            String wrong = e.error != null ? e.error : note;
+            CharSequence sub = wrong == null ? state : android.text.TextUtils.concat(state, "\n", Sheets.warning(a, wrong));
+            LinearLayout row = Rows.row(a, 0, e.name, sub);
+            row.setPadding(Ui.dp(a, 16), Ui.dp(a, 6), Ui.dp(a, 8), Ui.dp(a, 6));
             if (have > 0 && transfer == null) {
-                TextView drop = small(a, "Discard", Ui.PLAIN);
-                drop.setContentDescription("Discard the part of " + e.name + " downloaded so far");
-                drop.setOnClickListener(v -> models.delete(e));
-                row.addView(drop, after(a));
+                ImageView drop = Ui.quietIcon(a, R.drawable.ic_delete, "Delete the part of " + e.name + " downloaded so far");
+                drop.setOnClickListener(v -> a.confirm("Delete the partial download?", "This frees " + Ui.bytes(have) + ".", "Delete", true, () -> models.delete(e)));
+                row.addView(drop);
             }
-            TextView get = small(a, have > 0 ? "Continue" : "Download", Ui.PRIMARY);
-            get.setContentDescription((have > 0 ? "Continue the download of " : "Download ") + e.name);
-            enable(get, transfer == null && e.error == null && !e.sha256.isEmpty());
-            get.setOnClickListener(v -> models.download(e));
-            row.addView(get, after(a));
-            box.addView(row, gap(a, 10));
-            String note = models.memoryNote(e);
-            if (note != null) box.addView(Ui.text(a, note, 13, R.color.warn), gap(a, 4));
+            TextView load = Ui.small(a, have > 0 ? "Resume" : "Download", installed.isEmpty() ? Ui.PRIMARY : Ui.QUIET);
+            load.setContentDescription((have > 0 ? "Resume the download of " : "Download ") + e.name);
+            Ui.enable(load, transfer == null && e.error == null && !e.sha256.isEmpty());
+            load.setOnClickListener(v -> models.download(e));
+            row.addView(load, Ui.margins(Ui.lp(Ui.WRAP, Ui.WRAP), Ui.dp(a, 6), 0, 0, 0));
+            Rows.add(get, row);
         }
-        if (none != null) box.addView(Ui.text(a, none, 13.5f, R.color.muted), gap(a, 6));
+        String none = models.listProblem != null && (a.serverKnown() || installed.isEmpty()) ? models.listProblem
+                : get.getChildCount() == 0 && installed.isEmpty() && transfer == null
+                ? a.serverKnown() ? "The server has no model for the phone. Import a .gguf file instead." : "The server's models are not listed yet." : null;
+        if (get.getChildCount() > 0 || none != null) box.addView(Rows.title(a, "Get a model"), gap(a, 20));
+        if (none != null) {
+            TextView why = Ui.text(a, none, 14, R.color.muted);
+            why.setPadding(Ui.dp(a, 4), 0, Ui.dp(a, 4), 0);
+            box.addView(why, gap(a, 4));
+        }
+        if (get.getChildCount() > 0) box.addView(get, gap(a, 6));
 
-        LinearLayout foot = Ui.row(a);
-        TextView bring = small(a, "Import .gguf", Ui.PLAIN);
-        bring.setContentDescription("Import a .gguf model file from this phone");
-        enable(bring, transfer == null);
-        bring.setOnClickListener(v -> a.importModel());
-        foot.addView(bring);
-        TextView again = small(a, "Refresh", Ui.PLAIN);
-        again.setContentDescription("Ask the server for its list of models again");
-        again.setOnClickListener(v -> models.refresh(null));
-        foot.addView(again, after(a));
-        box.addView(foot, gap(a, 20));
+        LinearLayout foot = Rows.card(a);
+        LinearLayout bring = Rows.add(foot, Rows.action(a, R.drawable.ic_download, "Import a .gguf file", null, false, a::importModel));
+        Ui.enable(bring, transfer == null);
+        Rows.add(foot, Rows.action(a, R.drawable.ic_redo, "Refresh the list", null, false, () -> models.refresh(null)));
+        box.addView(foot, gap(a, 16));
     }
 
-    /**
-     * The model that is used, highlighted: its state in one line, loading and unloading, the size of its context,
-     * deleting, and while it is loaded the full figures behind Details.
-     */
-    private static LinearLayout card(MainActivity a, LinearLayout box, Shown shown, PhoneModels.Entry e, JSONObject info, boolean loaded) {
+    /** Under the model that is used: loading and unloading it, the size of its context, and while it is loaded the full figures. */
+    private static void controls(MainActivity a, LinearLayout box, LinearLayout card, Shown shown, PhoneModels.Entry e, JSONObject info, boolean loaded) {
         Phone phone = a.app.phone;
         PhoneModels models = phone.models;
         boolean loading = phone.loading != null;
-        boolean live = loaded && !loading;
-        LinearLayout card = Ui.column(a);
-        card.setBackground(Ui.round(a, Ui.color(a, R.color.surface2), 12, Ui.color(a, R.color.accent)));
-        card.setPadding(Ui.dp(a, 12), Ui.dp(a, 10), Ui.dp(a, 12), Ui.dp(a, 10));
+        LinearLayout under = Ui.column(a);
+        under.setPadding(Ui.dp(a, 52), 0, Ui.dp(a, 14), Ui.dp(a, 6));
+        if (phone.loadError != null) under.addView(Ui.text(a, phone.loadError, 14, R.color.danger), gap(a, 0));
 
-        LinearLayout top = Ui.row(a);
-        String state = loading ? "Loading…" : live ? summary(info) : "Not loaded · " + Ui.bytes(models.file(e).length());
-        LinearLayout words = words(a, e.name, state);
-        if (live) shown.summary = (TextView) words.getChildAt(1);
-        top.addView(words, Ui.lp(0, Ui.WRAP, 1));
-        top.addView(delete(a, e), after(a));
-        card.addView(top);
-        if (phone.loadError != null) card.addView(Ui.text(a, phone.loadError, 13.5f, R.color.danger), gap(a, 6));
-
-        LinearLayout row = Ui.row(a);
-        if (loaded || loading) {
-            TextView unload = small(a, loading ? "Stop loading" : "Unload", Ui.PLAIN);
-            unload.setContentDescription(loading ? "Stop loading the model" : "Unload the model from the phone's memory");
-            unload.setOnClickListener(v -> phone.unload());
-            row.addView(unload);
-        } else {
-            TextView load = small(a, "Load", Ui.PLAIN);
-            load.setContentDescription("Load " + e.name + " into the phone's memory now");
-            load.setOnClickListener(v -> phone.load());
-            row.addView(load);
-        }
         int chosen = models.chosenContext(), auto = models.contextFor(e);
-        TextView context = small(a, "Context: " + (chosen > 0 ? Ui.shortCount(chosen) : "auto, " + Ui.shortCount(auto)) + "  ▾", Ui.PLAIN);
-        context.setContentDescription("Context: " + (chosen > 0 ? Ui.count(chosen) + " tokens" : "by this phone's memory, " + Ui.count(auto) + " tokens")
-                + ". Opens a list of sizes.");
-        context.setOnClickListener(v -> {
-            PopupMenu menu = new PopupMenu(a, context);
-            int[] sizes = {0, 2048, 4096, 8192, 16384, 32768};
-            for (int i = 0; i < sizes.length; i++) {
-                menu.getMenu().add(0, i, i, (sizes[i] == 0 ? "By this phone's memory" : Ui.count(sizes[i]) + " tokens") + (sizes[i] == chosen ? "  ✓" : ""));
-            }
-            menu.setOnMenuItemClickListener(item -> {
-                models.setContext(sizes[item.getItemId()]);
-                if (phone.loaded() && !phone.busy()) {
-                    phone.unload(); // the size is fixed when a model is loaded
-                    Ui.toast(a, "The model was unloaded. It is loaded with the new size by the next message.");
-                }
-                paint(a, box);
-                return true;
-            });
-            menu.show();
+        LinearLayout buttons = Ui.row(a);
+        TextView load = Ui.small(a, loading ? "Stop loading" : loaded ? "Unload" : "Load now", Ui.PLAIN);
+        load.setBackground(Ui.inset(Ui.ripple(a, Ui.round(a, Ui.color(a, R.color.surface), 18), 18), Ui.dp(a, 6)));
+        load.setOnClickListener(v -> {
+            if (loaded || loading) phone.unload();
+            else phone.load();
         });
-        row.addView(context, after(a));
-        card.addView(row, gap(a, 10));
+        buttons.addView(load);
+        TextView context = Ui.small(a, "Context: " + Ui.shortCount(chosen > 0 ? chosen : auto), Ui.PLAIN);
+        context.setBackground(Ui.inset(Ui.ripple(a, Ui.round(a, Ui.color(a, R.color.surface), 18), 18), Ui.dp(a, 6)));
+        context.setContentDescription("Context: " + Ui.count(chosen > 0 ? chosen : auto) + " tokens" + (chosen > 0 ? "" : ", chosen automatically") + ". Change");
+        context.setOnClickListener(v -> {
+            Menu menu = new Menu(a).title("Context size");
+            for (int size : new int[]{0, 2048, 4096, 8192, 16384, 32768}) {
+                menu.pick(size == 0 ? "Automatic" : Ui.count(size) + " tokens", size == 0 ? "Fits this phone's memory: " + Ui.count(auto) : null, size == chosen, () -> {
+                    models.setContext(size);
+                    if (phone.loaded() && !phone.busy()) {
+                        phone.unload(); // the size is fixed when a model is loaded
+                        Ui.toast(a, "Your next message loads the model with the new size.");
+                    }
+                    paint(a, box);
+                });
+            }
+            menu.show(context, false);
+        });
+        buttons.addView(context, Ui.margins(Ui.lp(Ui.WRAP, Ui.WRAP), Ui.dp(a, 8), 0, 0, 0));
+        under.addView(buttons);
 
-        if (live) {
+        if (loaded && !loading) {
             TextView toggle = Ui.action(a, "");
             shown.detailsToggle = toggle;
             shown.engine = Ui.text(a, engine(info), 12.5f, R.color.muted);
             shown.engine.setTextIsSelectable(true); // to copy into a note when comparing builds
             toggle.setOnClickListener(v -> {
                 shown.details = !shown.details;
+                Motion.change(box);
                 details(shown);
             });
             details(shown);
             // the action's own padding is taken back so that its words line up with the name
-            card.addView(toggle, Ui.margins(Ui.lp(Ui.WRAP, Ui.WRAP), -Ui.dp(a, 8), Ui.dp(a, 4), 0, 0));
-            card.addView(shown.engine, gap(a, 2));
+            under.addView(toggle, Ui.margins(Ui.lp(Ui.WRAP, Ui.WRAP), -Ui.dp(a, 10), 0, 0, 0));
+            under.addView(shown.engine, Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), 0, 0, 0, Ui.dp(a, 6)));
         }
-        return card;
+        card.addView(under, Ui.lp(Ui.MATCH, Ui.WRAP));
+    }
+
+    private static final String[][] GROUPS = {
+            {"Looks things up on the phone", "time", "calendar", "contacts", "location", "device"},
+            {"Goes online", "weather", "web", "desktop"},
+            {"Does things on the phone", "timer", "alarm", "directions", "call", "sms"},
+    };
+
+    private static int icon(String tool) {
+        switch (tool) {
+            case "time": case "timer": return R.drawable.ic_clock;
+            case "calendar": return R.drawable.ic_calendar;
+            case "contacts": return R.drawable.ic_person;
+            case "location": return R.drawable.ic_place;
+            case "device": return R.drawable.ic_battery;
+            case "weather": return R.drawable.ic_cloud;
+            case "web": return R.drawable.ic_globe;
+            case "desktop": return R.drawable.ic_desktop;
+            case "alarm": return R.drawable.ic_bell;
+            case "directions": return R.drawable.ic_route;
+            case "call": return R.drawable.ic_call;
+            default: return R.drawable.ic_message;
+        }
     }
 
     /** What the model on the phone may use. These are the phone's own choices, for every chat it answers in. */
     static void tools(MainActivity a) {
         Phone phone = a.app.phone;
-        LinearLayout box = Sheets.sheet(a, "Tools of the phone's model");
+        LinearLayout box = Sheets.sheet(a, "Tools on this phone");
         Dialog dialog = Sheets.dialog(box);
-        box.addView(Ui.text(a, "What the model on this phone may use, in every chat it answers. “Ask first”: every use waits for your yes, "
-                + "and you see exactly what would be done. “Allow”: it is used without asking. Web search and the desktop model go through "
-                + "your server and the weather comes from open-meteo.com; everything else is done on the phone and needs no connection. "
-                + "The model reads the list of its tools before every conversation: turning off what you do not use makes it start sooner.",
-                14, R.color.muted), gap(a, 2));
+        TextView about = Ui.text(a, "For every chat this phone answers. Fewer tools make replies start sooner.", 14, R.color.muted);
+        about.setPadding(Ui.dp(a, 4), 0, Ui.dp(a, 4), 0);
+        box.addView(about, gap(a, 0));
         LinearLayout rows = Ui.column(a);
-        box.addView(rows, gap(a, 4));
+        box.addView(rows, gap(a, 0));
         Runnable[] paint = new Runnable[1];
         paint[0] = () -> {
             rows.removeAllViews();
-            for (String[] tool : Phone.TOOLS) {
-                String key = tool[0], now = phone.toolMode(key);
-                TextView name = Ui.text(a, tool[1], 15.5f, R.color.text);
-                name.setTypeface(Typeface.DEFAULT_BOLD);
-                rows.addView(name, gap(a, 18));
-                String detail, missing = null, warning = null;
-                switch (key) {
-                    case "time":
-                        detail = "Each of your messages is given to the model with the day, the date, the time and the time zone it was sent in, from the phone's clock.";
-                        break;
-                    case "weather":
-                        detail = "The weather now, today and tomorrow, from open-meteo.com, a free service without an account. It is told the place the model "
-                                + "asks about, or without one this phone's approximate position, rounded to about a kilometre. Nothing else is sent.";
-                        break;
-                    case "calendar":
-                        detail = "Reads the next events from the calendars on this phone, at most 15. They are given to the model and stay in the chat.";
-                        break;
-                    case "device":
-                        detail = "The battery's charge, whether it is charging, and whether the phone is on Wi-Fi, on the mobile network or offline.";
-                        break;
-                    case "location":
-                        detail = "Where the phone is: its coordinates, " + (phone.locationExact ? "as exact as the phone knows them" : "rounded to about a kilometre")
-                                + ", and the time zone. Nothing is looked up anywhere.";
-                        break;
-                    case "web":
-                        detail = "A search made by your server" + (phone.webService.isEmpty() ? "" : ", with " + phone.webService) + ". The search words leave the phone.";
-                        if (!phone.serverReachable) missing = "the server cannot be reached";
-                        else if (!phone.webAvailable) missing = "web search is turned off on the server";
-                        break;
-                    case "timer":
-                        detail = "Starts a timer in the phone's clock app.";
-                        break;
-                    case "alarm":
-                        detail = "Sets an alarm in the phone's clock app.";
-                        break;
-                    case "directions":
-                        detail = "Opens the maps app with directions to a place.";
-                        break;
-                    case "contacts":
-                        detail = "Looks a name up in the contacts on this phone. At most five matches with their numbers are given to the model, and they stay in the chat.";
-                        break;
-                    case "call":
-                        detail = a.checkSelfPermission(android.Manifest.permission.CALL_PHONE) == android.content.pm.PackageManager.PERMISSION_GRANTED
-                                ? "Places a call to a number."
-                                : "Opens the dialer with the number, and you place the call. Android asks at the first call whether this app may place calls itself.";
-                        if ("allow".equals(now)) warning = "Allowed: a call is started without asking you first.";
-                        break;
-                    case "sms":
-                        detail = phone.smsDirect() ? "Sends a text message itself, once Android allows that. Until then the messaging app opens with the message written."
-                                : "Opens the messaging app with the message written. You send it there.";
-                        if ("allow".equals(now)) warning = phone.smsDirect() ? "Allowed: a message is sent without asking you first." : null;
-                        break;
-                    default:
-                        detail = "The phone's model can put a question to the model on your server and use the answer. That model sees only the question.";
-                        if (!phone.serverReachable) missing = "the server cannot be reached";
-                        else if (!phone.desktopReady) missing = "no model is running on the server";
-                        break;
+            List<String> placed = new ArrayList<>();
+            for (int g = 0; g <= GROUPS.length; g++) {
+                LinearLayout card = Rows.card(a);
+                for (String[] tool : Phone.TOOLS) {
+                    // a tool that is in no group is not lost: it stands at the end
+                    boolean here = g < GROUPS.length ? java.util.Arrays.asList(GROUPS[g]).indexOf(tool[0]) > 0 : !placed.contains(tool[0]);
+                    if (!here) continue;
+                    placed.add(tool[0]);
+                    row(a, card, tool[0], tool[1], paint);
                 }
-                rows.addView(Ui.text(a, detail, 13.5f, R.color.muted), gap(a, 2));
-                if (missing != null && !"off".equals(now)) rows.addView(Ui.text(a, "Not offered to the model right now: " + missing + ".", 13.5f, R.color.warn), gap(a, 2));
-                if (warning != null) rows.addView(Ui.text(a, warning, 13.5f, R.color.warn), gap(a, 2));
-                String[][] choices = "time".equals(key) ? new String[][]{{"off", "Off"}, {"allow", "On"}}
-                        : new String[][]{{"off", "Off"}, {"ask", "Ask first"}, {"allow", "Allow"}};
-                if ("time".equals(key) && "ask".equals(now)) now = "allow";
-                LinearLayout pick = Ui.row(a);
-                for (String[] choice : choices) {
-                    TextView option = choice(a, pick, choice[1], choice[0].equals(now));
-                    option.setContentDescription(tool[1] + ": " + choice[1]);
-                    option.setOnClickListener(v -> {
-                        phone.setToolMode(key, choice[0]);
-                        paint[0].run();
-                        a.renderTools();
-                    });
-                }
-                rows.addView(pick, gap(a, 8));
-                if ("sms".equals(key) && !"off".equals(now)) {
-                    // how a message leaves: written into the messaging app for you to send, or sent by this app
-                    boolean direct = phone.smsDirect();
-                    LinearLayout how = Ui.row(a);
-                    how.setGravity(Gravity.CENTER_VERTICAL);
-                    how.addView(Ui.text(a, "Direct SMS send", 14, R.color.text), Ui.lp(0, Ui.WRAP, 1));
-                    LinearLayout onOff = Ui.row(a);
-                    for (boolean value : new boolean[]{false, true}) {
-                        TextView option = choice(a, onOff, value ? "On" : "Off", value == direct);
-                        option.setContentDescription("Direct SMS send: " + (value ? "on" : "off"));
-                        option.setOnClickListener(v -> {
-                            phone.setSmsDirect(value);
-                            paint[0].run();
-                        });
-                    }
-                    how.addView(onOff, Ui.lp(Ui.dp(a, 132), Ui.WRAP));
-                    rows.addView(how, gap(a, 10));
-                    if (direct) {
-                        rows.addView(Ui.text(a, "Android asks for the permission when the first message is to be sent. It may refuse it to an app that did not come "
-                                + "from a store until “Allow restricted settings” is chosen for this app in Android's settings.", 13, R.color.muted), gap(a, 4));
-                    }
-                }
+                if (card.getChildCount() == 0) continue;
+                rows.addView(Rows.title(a, g < GROUPS.length ? GROUPS[g][0] : "Other"), gap(a, g == 0 ? 14 : 20));
+                rows.addView(card, gap(a, 6));
             }
         };
         paint[0].run();
         dialog.show();
+    }
+
+    /** One tool. What is said under its name is only what matters for the choice: where something goes, or what happens unasked. */
+    private static void row(MainActivity a, LinearLayout card, String key, String label, Runnable[] paint) {
+        Phone phone = a.app.phone;
+        boolean onOff = "time".equals(key);
+        String mode = phone.toolMode(key), now = onOff && "ask".equals(mode) ? "allow" : mode;
+        boolean on = !"off".equals(now), allowed = "allow".equals(now);
+        String sub = null, warning = null;
+        switch (key) {
+            case "weather":
+                sub = "The place goes to open-meteo.com";
+                break;
+            case "web":
+                sub = "Search words go to your server" + (phone.webService.isEmpty() ? "" : " and " + phone.webService);
+                if (!phone.serverReachable) warning = "Not usable now: no connection to the server";
+                else if (!phone.webAvailable) warning = "Not usable now: turned off on the server";
+                break;
+            case "desktop":
+                sub = "The question goes to your server";
+                if (!phone.serverReachable) warning = "Not usable now: no connection to the server";
+                else if (!phone.desktopReady) warning = "Not usable now: the desktop model is off";
+                break;
+            case "location":
+                sub = phone.locationExact ? "Exact coordinates" : "Rounded to about a kilometre";
+                break;
+            case "call":
+                boolean direct = a.checkSelfPermission(android.Manifest.permission.CALL_PHONE) == android.content.pm.PackageManager.PERMISSION_GRANTED;
+                if (allowed) warning = "Calls without asking you";
+                else if (!direct) sub = "Opens the dialer until Android allows calls";
+                break;
+            case "sms":
+                if (allowed && phone.smsDirect()) warning = "Sends without asking you";
+                else if (!phone.smsDirect()) sub = "Opens the message for you to send";
+                break;
+            default:
+                break;
+        }
+        if (warning != null && !on) warning = null;
+        CharSequence line = warning == null ? sub : sub == null ? Sheets.warning(a, warning) : android.text.TextUtils.concat(sub, "\n", Sheets.warning(a, warning));
+        LinearLayout[] row = new LinearLayout[1];
+        row[0] = Rows.choice(a, icon(key), label, line, Sheets.modeName(now, onOff), on, () -> Sheets.toolMenu(a, row[0], label, now, onOff, true, to -> {
+            phone.setToolMode(key, to);
+            paint[0].run();
+            a.renderTools();
+        }));
+        Rows.add(card, row[0]);
+        if ("sms".equals(key) && on) {
+            // how a message leaves: written into the messaging app for you to send, or sent by this app
+            LinearLayout how = Rows.toggle(a, 0, "Send without the messaging app", phone.smsDirect() ? "Android may need “Allow restricted settings” for this app" : null, phone.smsDirect(), value -> {
+                phone.setSmsDirect(value);
+                paint[0].run();
+            });
+            how.setPadding(Ui.dp(a, 52), Ui.dp(a, 6), Ui.dp(a, 14), Ui.dp(a, 6));
+            card.addView(how, Ui.lp(Ui.MATCH, Ui.WRAP));
+        }
     }
 }

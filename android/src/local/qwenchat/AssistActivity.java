@@ -18,13 +18,10 @@ import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
-import android.view.animation.DecelerateInterpolator;
-import android.view.animation.OvershootInterpolator;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
-import android.widget.PopupMenu;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -98,16 +95,24 @@ public final class AssistActivity extends Activity implements MessageView.Host {
     private Capped scroll;
     private EditText input;
     private ImageView sendButton;
-    private TextView webChip, pasteChip, effortChip, quoteLabel, quoteText, hint;
-    private LinearLayout quoteCard;
+    private TextView quoteLabel, quoteText, hint;
+    private LinearLayout quoteCard, webChip, pasteChip, effortChip;
     private HorizontalScrollView chipScroll;
     private Glow.Edges edges;
     private Glow.Ring ring;
 
     // ---------------------------------------------------------------------------------------------
     @Override
+    protected void attachBaseContext(Context base) {
+        super.attachBaseContext(base);
+        android.content.res.Configuration look = Theme.override(base);
+        if (look != null) applyOverrideConfiguration(look);
+    }
+
+    @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
+        Theme.apply(this, false);
         overridePendingTransition(0, 0);
         app = (App) getApplication();
         api = app.api;
@@ -226,12 +231,12 @@ public final class AssistActivity extends Activity implements MessageView.Host {
         card.setClickable(true);
         card.setVisibility(View.GONE);
         LinearLayout top = Ui.column(this);
-        top.setPadding(dp(16), dp(8), dp(6), 0);
+        top.setPadding(dp(18), dp(8), dp(4), 0);
         View handle = new View(this);
         handle.setBackground(Ui.round(this, Ui.color(this, R.color.border), 2));
         LinearLayout.LayoutParams handleParams = Ui.lp(dp(36), dp(4));
         handleParams.gravity = Gravity.CENTER_HORIZONTAL;
-        handleParams.rightMargin = dp(10);
+        handleParams.rightMargin = dp(14);
         top.addView(handle, handleParams);
         LinearLayout head = Ui.row(this);
         head.addView(Ui.text(this, getString(R.string.app_name), 13, R.color.muted), Ui.lp(0, Ui.WRAP, 1));
@@ -239,23 +244,39 @@ public final class AssistActivity extends Activity implements MessageView.Host {
             ImageView small = Ui.iconButton(this, R.drawable.ic_bubble, "Keep as a bubble");
             small.setColorFilter(Ui.color(this, R.color.muted));
             small.setOnClickListener(v -> putAway());
-            head.addView(small, Ui.lp(dp(40), dp(40)));
+            head.addView(small);
         }
         ImageView close = Ui.iconButton(this, R.drawable.ic_close, "Close");
         close.setColorFilter(Ui.color(this, R.color.muted));
         close.setOnClickListener(v -> close());
-        head.addView(close, Ui.lp(dp(40), dp(40)));
+        head.addView(close);
         top.addView(head, Ui.lp(Ui.MATCH, Ui.WRAP));
         top.setOnTouchListener(new View.OnTouchListener() { // pulled down: put away; pulled up: the whole app
             private float from;
 
+            private void back() {
+                stack.animate().translationY(0).setDuration(Motion.OUT).setInterpolator(Motion.ARRIVE).start();
+            }
+
             @Override
             public boolean onTouch(View v, MotionEvent e) {
-                if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
-                    from = e.getRawY();
-                } else if (e.getActionMasked() == MotionEvent.ACTION_UP) {
-                    if (e.getRawY() - from > dp(48)) putAway();
-                    else if (from - e.getRawY() > dp(48)) openInApp();
+                float by = e.getRawY() - from;
+                switch (e.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        from = e.getRawY();
+                        stack.animate().cancel();
+                        break;
+                    case MotionEvent.ACTION_MOVE: // the panel comes along: all the way down, a little way up
+                        stack.setTranslationY(by > 0 ? by : Math.max(-dp(28), by / 3));
+                        break;
+                    case MotionEvent.ACTION_UP:
+                        if (by > dp(64)) putAway();
+                        else if (by < -dp(64)) openInApp();
+                        else back();
+                        break;
+                    default:
+                        back();
+                        break;
                 }
                 return true;
             }
@@ -286,32 +307,32 @@ public final class AssistActivity extends Activity implements MessageView.Host {
         quoteCard.setVisibility(View.GONE);
         quoteCard.setPadding(dp(16), dp(10), dp(4), dp(10));
         LinearLayout quote = Ui.column(this);
-        quoteLabel = Ui.text(this, "", 12.5f, R.color.muted);
+        quoteLabel = Ui.text(this, "", 13, R.color.muted);
         quote.addView(quoteLabel);
         quoteText = Ui.text(this, "", 14, R.color.text);
         quoteText.setMaxLines(3);
         quoteText.setEllipsize(android.text.TextUtils.TruncateAt.END);
         quote.addView(quoteText, Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), 0, dp(2), 0, 0));
         quoteCard.addView(quote, Ui.lp(0, Ui.WRAP, 1));
-        ImageView drop = Ui.iconButton(this, R.drawable.ic_close, "Leave the selected text out");
+        ImageView drop = Ui.iconButton(this, R.drawable.ic_close, "Remove the selected text");
         drop.setColorFilter(Ui.color(this, R.color.muted));
         drop.setOnClickListener(v -> {
             quoted = null;
             renderComposer();
         });
-        quoteCard.addView(drop, Ui.lp(dp(40), dp(40)));
+        quoteCard.addView(drop);
         stack.addView(quoteCard, Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), 0, 0, 0, dp(8)));
 
         // small buttons above the message box; they scroll sideways when there are more than fit
         chips = Ui.row(this);
-        chips.setPadding(dp(4), dp(4), dp(4), dp(6));
-        pasteChip = chip("Paste clipboard");
+        chips.setPadding(dp(4), 0, dp(4), 0);
+        pasteChip = chip(R.drawable.ic_note);
         pasteChip.setOnClickListener(v -> paste());
         chips.addView(pasteChip, Ui.margins(Ui.lp(Ui.WRAP, Ui.WRAP), 0, 0, dp(8), 0));
-        effortChip = chip("");
+        effortChip = chip(R.drawable.ic_think);
         effortChip.setOnClickListener(v -> effortMenu());
         chips.addView(effortChip, Ui.margins(Ui.lp(Ui.WRAP, Ui.WRAP), 0, 0, dp(8), 0));
-        webChip = chip("");
+        webChip = chip(R.drawable.ic_globe);
         webChip.setOnClickListener(v -> {
             webChoice = !searchAllowed();
             renderComposer();
@@ -330,12 +351,11 @@ public final class AssistActivity extends Activity implements MessageView.Host {
         pill.setBackground(ring);
         pill.setElevation(dp(8));
         pill.setClickable(true);
-        pill.setPadding(dp(4), dp(3), dp(6), dp(3));
+        pill.setPadding(dp(3), dp(3), dp(3), dp(3));
         ImageView open = Ui.iconButton(this, R.drawable.ic_open, "Open in the app");
         open.setColorFilter(Ui.color(this, R.color.muted));
-        open.setPadding(dp(10), dp(10), dp(10), dp(10));
         open.setOnClickListener(v -> openInApp());
-        pill.addView(open, Ui.margins(Ui.lp(dp(42), dp(42)), 0, 0, 0, dp(2)));
+        pill.addView(open);
         input = new EditText(this);
         input.setBackground(null);
         input.setHint("Ask");
@@ -345,7 +365,7 @@ public final class AssistActivity extends Activity implements MessageView.Host {
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         Ui.noLearning(input);
         input.setMaxLines(5);
-        input.setMinHeight(dp(46));
+        input.setMinHeight(dp(48));
         input.setGravity(Gravity.CENTER_VERTICAL);
         input.setPadding(dp(4), dp(10), dp(6), dp(10));
         input.addTextChangedListener(new TextWatcher() {
@@ -361,15 +381,12 @@ public final class AssistActivity extends Activity implements MessageView.Host {
             }
         });
         pill.addView(input, Ui.lp(0, Ui.WRAP, 1));
-        sendButton = new ImageView(this);
-        sendButton.setPadding(dp(9), dp(9), dp(9), dp(9));
-        sendButton.setColorFilter(Ui.color(this, R.color.on_accent));
-        sendButton.setBackground(Ui.ripple(this, Ui.round(this, Ui.color(this, R.color.accent), 20), 20));
+        sendButton = Ui.iconButton(this, R.drawable.ic_send, "Send");
         sendButton.setOnClickListener(v -> {
             if (live != null) stop();
             else send();
         });
-        pill.addView(sendButton, Ui.margins(Ui.lp(dp(40), dp(40)), 0, 0, 0, dp(3)));
+        pill.addView(sendButton);
         stack.addView(pill, Ui.lp(Ui.MATCH, Ui.WRAP));
 
         root.addView(stack, new FrameLayout.LayoutParams(Ui.MATCH, Ui.WRAP, Gravity.BOTTOM));
@@ -378,24 +395,17 @@ public final class AssistActivity extends Activity implements MessageView.Host {
         renderComposer();
     }
 
-    private TextView chip(String label) {
-        TextView t = Ui.text(this, label, 13, R.color.text);
-        t.setPadding(dp(13), dp(7), dp(13), dp(7));
-        t.setBackground(Ui.ripple(this, Ui.round(this, Ui.color(this, R.color.surface), 16, Ui.color(this, R.color.border)), 16));
-        t.setElevation(dp(3));
-        t.setClickable(true);
-        t.setFocusable(true);
-        Ui.singleLine(t);
-        return t;
+    private LinearLayout chip(int icon) {
+        LinearLayout chip = Ui.chip(this, icon, R.color.surface);
+        chip.setElevation(dp(2));
+        return chip;
     }
 
     /** The panel rises into place; when it was called up by the gesture the edges of the screen light up for a moment. */
     private void greet(boolean called) {
         stack.setAlpha(0f);
-        stack.setTranslationY(dp(26));
-        stack.animate().alpha(1f).translationY(0).setDuration(180).setInterpolator(new DecelerateInterpolator()).start();
-        pill.setScaleX(0.55f);
-        pill.animate().scaleX(1f).setDuration(260).setInterpolator(new OvershootInterpolator(1.4f)).start();
+        stack.setTranslationY(dp(40));
+        stack.animate().alpha(1f).translationY(0).setDuration(Motion.IN).setInterpolator(Motion.ARRIVE).start();
         if (!called) return;
         edges.play();
         ring.flash();
@@ -407,7 +417,7 @@ public final class AssistActivity extends Activity implements MessageView.Host {
         if (closing) return;
         closing = true;
         hideKeyboard();
-        stack.animate().alpha(0f).translationY(dp(20)).setDuration(130).withEndAction(this::leave).start();
+        stack.animate().alpha(0f).translationYBy(dp(40)).setDuration(Motion.OUT).setInterpolator(Motion.LEAVE).withEndAction(this::leave).start();
     }
 
     private void leave() {
@@ -427,7 +437,7 @@ public final class AssistActivity extends Activity implements MessageView.Host {
     }
 
     private void notConnected() {
-        unusable("Open the app and connect it to your server first.");
+        unusable("Open the app to connect to your server.");
     }
 
     /** Nothing can be asked from here until something is done in the app. */
@@ -532,21 +542,27 @@ public final class AssistActivity extends Activity implements MessageView.Host {
         boolean writing = live != null;
         boolean can = writing || !sending && (quoted != null || input.getText().toString().trim().length() > 0);
         sendButton.setImageResource(writing ? R.drawable.ic_stop : R.drawable.ic_send);
-        sendButton.setContentDescription(writing ? "Stop" : "Send");
-        sendButton.setAlpha(can ? 1f : 0.4f);
+        sendButton.setContentDescription(writing ? "Stop the reply" : "Send");
+        sendButton.setEnabled(can);
+        sendButton.setColorFilter(Ui.color(this, can ? R.color.on_accent : R.color.muted));
+        sendButton.setBackground(new Ui.Inset(
+                Ui.ripple(this, Ui.round(this, Ui.color(this, can ? R.color.accent : R.color.surface2), 20), 20), dp(4)));
         ring.setWorking(writing || sending);
         boolean usable = input.isEnabled() && !writing;
         boolean allowed = searchAllowed();
         webChip.setVisibility(webAvailable ? View.VISIBLE : View.GONE);
-        webChip.setText(always ? "Web: allowed in this chat" : allowed ? "Web: allowed for this message" : "Web: asks first");
+        Ui.paintChip(webChip, allowed ? "Web allowed" : "Web asks first", allowed, "Web search: " + (always ? "allowed in this chat"
+                : allowed ? "allowed for this message. Tap to be asked first" : "asks first. Tap to allow it for this message"));
         webChip.setClickable(!always);
-        webChip.setTextColor(Ui.color(this, allowed ? R.color.accent : R.color.text));
+        Ui.paintChip(pasteChip, "Paste", false, "Paste the clipboard");
         pasteChip.setVisibility(canPaste ? View.VISIBLE : View.GONE);
-        effortChip.setText("Thinking: " + MainActivity.effortLabel(effort) + "  ▾");
+        boolean off = "none".equals(effort);
+        Ui.paintChip(effortChip, off ? "No thinking" : effort.isEmpty() ? "Thinking" : MainActivity.effortLabel(effort), !off && !effort.isEmpty(),
+                "Thinking: " + MainActivity.effortLabel(effort) + ". Change");
         chipScroll.setVisibility(usable ? View.VISIBLE : View.GONE);
         quoteCard.setVisibility(usable && quoted != null ? View.VISIBLE : View.GONE);
         if (quoted != null) {
-            quoteLabel.setText("Selected text  ·  " + Ui.count(quoted.length()) + " characters");
+            quoteLabel.setText("Selected text · " + Ui.count(quoted.length()) + " characters");
             quoteText.setText(quoted.length() > 600 ? quoted.substring(0, 600) : quoted);
         }
         input.setHint(quoted != null ? "Ask about the selected text" : "Ask");
@@ -561,21 +577,19 @@ public final class AssistActivity extends Activity implements MessageView.Host {
         }
         values.add("none");
         if (!values.contains(effort)) values.add(effort);
-        PopupMenu menu = new PopupMenu(this, effortChip);
-        for (int i = 0; i < values.size(); i++) {
-            menu.getMenu().add(0, i, i, MainActivity.effortLabel(values.get(i)) + (values.get(i).equals(effort) ? "  ✓" : ""));
+        Menu menu = new Menu(this).title("Thinking level");
+        for (String value : values) {
+            menu.pick(MainActivity.effortLabel(value), value.isEmpty() ? "The model's own setting" : null, value.equals(effort), () -> {
+                effort = value;
+                prefs.setAssistEffort(effort);
+                renderComposer();
+                // a chat that is already going thinks at the new level from its next reply on
+                if (chatId != null) {
+                    call("PATCH", "/api/chats/" + chatId, Api.json("effort", effort.isEmpty() ? null : effort), result -> {}, this::fail);
+                }
+            });
         }
-        menu.setOnMenuItemClickListener(item -> {
-            effort = values.get(item.getItemId());
-            prefs.setAssistEffort(effort);
-            renderComposer();
-            // a chat that is already going thinks at the new level from its next reply on
-            if (chatId != null) {
-                call("PATCH", "/api/chats/" + chatId, Api.json("effort", effort.isEmpty() ? null : effort), result -> {}, this::fail);
-            }
-            return true;
-        });
-        menu.show();
+        menu.show(effortChip, false);
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -591,7 +605,7 @@ public final class AssistActivity extends Activity implements MessageView.Host {
     private void fail(Api.Failure failure) {
         sending = false;
         if (failure.status == 401) {
-            unusable("The app is signed out. Open it and sign in again.");
+            unusable("Open the app to sign in again.");
             return;
         } else {
             Ui.toast(this, failure.getMessage());
@@ -883,10 +897,10 @@ public final class AssistActivity extends Activity implements MessageView.Host {
         // what the reply waits for gets a line of its own only when nothing else shows that it is going on
         String text = "";
         if (l.running == null && l.asking == null && l.content.length() == 0) {
-            if ("compacting".equals(l.phase)) text = "Making room…";
+            if ("compacting".equals(l.phase)) text = "Writing notes on earlier messages…";
             else if ("Thinking…".equals(think)) text = "";
             else if (l.searches.length() > 0) text = "Reading the results…";
-            else if (l.reasoning.length() == 0) text = "waking".equals(l.phase) ? "Waking the model…" : "switching".equals(l.phase) ? "Switching the model…" : "prompt".equals(l.phase) ? "Reading…" : "Starting…";
+            else if (l.reasoning.length() == 0) text = "waking".equals(l.phase) ? "Waking the model…" : "switching".equals(l.phase) ? "Switching models…" : "prompt".equals(l.phase) ? "Reading the conversation…" : "Starting…";
         }
         l.view.liveLabels(think, text);
     }
@@ -897,7 +911,12 @@ public final class AssistActivity extends Activity implements MessageView.Host {
         TextView text = Ui.text(this, m.content, 15.5f, R.color.text);
         text.setLineSpacing(0, 1.25f);
         text.setMaxLines(6);
-        text.setBackground(Ui.round(this, Ui.color(this, R.color.user_bubble), 16));
+        text.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        text.setOnClickListener(v -> { // a long one opens and closes with a tap
+            scroll.stay();
+            text.setMaxLines(text.getMaxLines() == 6 ? Integer.MAX_VALUE : 6);
+        });
+        text.setBackground(Ui.round(this, Ui.color(this, R.color.user_bubble), 18));
         text.setPadding(dp(12), dp(8), dp(12), dp(8));
         text.setMaxWidth((int) (getResources().getDisplayMetrics().widthPixels * 0.8f));
         row.addView(text, Ui.lp(Ui.WRAP, Ui.WRAP));
@@ -935,7 +954,9 @@ public final class AssistActivity extends Activity implements MessageView.Host {
             }
             list.addView(view, Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), 0, 0, 0, dp(10)));
         }
+        boolean first = card.getVisibility() != View.VISIBLE && !messages.isEmpty();
         card.setVisibility(messages.isEmpty() ? View.GONE : View.VISIBLE);
+        if (first) Motion.enter(card);
         paintLive();
         renderComposer();
     }

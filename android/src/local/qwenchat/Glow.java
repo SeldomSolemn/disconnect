@@ -26,6 +26,10 @@ final class Glow {
     private Glow() {}
 
     static int[] colours(Context c) {
+        if ("mono".equals(Theme.name(c))) { // a theme without colour glows without it
+            int text = Ui.color(c, R.color.text), muted = Ui.color(c, R.color.muted);
+            return new int[] {text, muted, Ui.color(c, R.color.border), muted, text};
+        }
         return new int[] {Ui.color(c, R.color.accent), Ui.color(c, R.color.hl_key), Ui.color(c, R.color.part_notes),
                 Ui.color(c, R.color.hl_type), Ui.color(c, R.color.accent)};
     }

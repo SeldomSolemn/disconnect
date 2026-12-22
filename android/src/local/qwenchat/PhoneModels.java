@@ -221,7 +221,7 @@ final class PhoneModels {
     /** Whether the phone has the memory to hold this file at all, with room for the rest of Android. */
     String memoryNote(Entry e) {
         long ram = ramBytes();
-        if (e.size > ram * 6 / 10) return "This model is large for this phone's memory (" + Ui.bytes(ram) + "): it may be slow or be closed by Android.";
+        if (e.size > ram * 6 / 10) return "May be too large for this phone's " + Ui.bytes(ram) + " of memory";
         return null;
     }
 

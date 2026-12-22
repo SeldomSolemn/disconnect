@@ -15,13 +15,14 @@
         <item name="android:windowOptOutEdgeToEdgeEnforcement">true</item>
     </style>
     <style name="Sheet" parent="android:Theme.Material.Light.Dialog">
-        <item name="android:windowBackground">@drawable/sheet_bg</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimAmount">0.45</item>
         <item name="android:windowNoTitle">true</item>
         <item name="android:colorAccent">@color/accent</item>
         <item name="android:textColorPrimary">@color/text</item>
         <item name="android:textColorSecondary">@color/muted</item>
         <item name="android:textColorHint">@color/muted</item>
-        <item name="android:windowAnimationStyle">@android:style/Animation.InputMethod</item>
+        <item name="android:windowAnimationStyle">@style/SheetMotion</item>
     </style>
     <style name="Assist" parent="android:Theme.Material.Light.NoActionBar">
         <item name="android:windowIsTranslucent">true</item>
@@ -37,5 +38,58 @@
         <item name="android:textColorHint">@color/muted</item>
         <item name="android:windowAnimationStyle">@null</item>
         <item name="android:windowOptOutEdgeToEdgeEnforcement">true</item>
+    </style>
+    <!-- a short question in the middle of the screen -->
+    <style name="Ask" parent="android:Theme.Material.Light.Dialog">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowMinWidthMinor">0%</item>
+        <item name="android:windowMinWidthMajor">0%</item>
+        <item name="android:backgroundDimAmount">0.45</item>
+        <item name="android:windowAnimationStyle">@style/PopMotion</item>
+    </style>
+    <style name="SheetMotion">
+        <item name="android:windowEnterAnimation">@anim/sheet_in</item>
+        <item name="android:windowExitAnimation">@anim/sheet_out</item>
+    </style>
+    <style name="StillMotion">
+        <item name="android:windowExitAnimation">@anim/sheet_out</item>
+    </style>
+    <style name="NoMotion">
+        <item name="android:windowEnterAnimation">@null</item>
+        <item name="android:windowExitAnimation">@null</item>
+    </style>
+    <style name="PopMotion">
+        <item name="android:windowEnterAnimation">@anim/pop_in</item>
+        <item name="android:windowExitAnimation">@anim/pop_out</item>
+    </style>
+    <!-- the accent of each theme, for what Android draws itself: the cursor, handles, switches (Theme.java) -->
+    <style name="AccentIndigo">
+        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:colorControlActivated">@color/accent</item>
+    </style>
+    <style name="AccentWallpaper">
+        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:colorControlActivated">@color/accent</item>
+    </style>
+    <style name="AccentMono">
+        <item name="android:colorAccent">#0F0F0F</item>
+        <item name="android:colorControlActivated">#0F0F0F</item>
+    </style>
+    <style name="AccentOcean">
+        <item name="android:colorAccent">#00658F</item>
+        <item name="android:colorControlActivated">#00658F</item>
+    </style>
+    <style name="AccentForest">
+        <item name="android:colorAccent">#2F6B3A</item>
+        <item name="android:colorControlActivated">#2F6B3A</item>
+    </style>
+    <style name="AccentEmber">
+        <item name="android:colorAccent">#A8420E</item>
+        <item name="android:colorControlActivated">#A8420E</item>
+    </style>
+    <style name="AccentOrchid">
+        <item name="android:colorAccent">#8A3A9C</item>
+        <item name="android:colorControlActivated">#8A3A9C</item>
     </style>
 </resources>

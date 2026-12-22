@@ -51,13 +51,18 @@ final class ContextSheet {
             paint.setColor(Ui.color(getContext(), R.color.surface2));
             canvas.drawRect(box, paint);
             boolean rtl = getLayoutDirection() == LAYOUT_DIRECTION_RTL;
-            float at = 0;
+            float at = 0, gap = Ui.dp(getContext(), 1.5f);
             for (int i = 0; i < sizes.length; i++) {
                 float len = w * Math.min(1f, sizes[i] / (float) total);
                 if (len <= 0) continue;
                 paint.setColor(colors[i]);
                 if (rtl) canvas.drawRect(w - at - len, 0, w - at, h, paint);
                 else canvas.drawRect(at, 0, at + len, h, paint);
+                if (len > gap * 3) { // a thin gap tells neighbours apart without their colours
+                    paint.setColor(Ui.color(getContext(), R.color.surface2));
+                    float edge = rtl ? w - at - len : at + len - gap;
+                    canvas.drawRect(edge, 0, edge + gap, h, paint);
+                }
                 at += len;
             }
             canvas.restore();
@@ -68,12 +73,12 @@ final class ContextSheet {
         switch (part) {
             case "instructions": return "Instructions";
             case "tool": return "Tool definitions";
-            case "notes": return "Notes on earlier messages";
+            case "notes": return "Notes";
             case "user": return "Your messages";
             case "files": return "Attached files";
             case "replies": return "Replies";
-            case "searches": return "Tool calls and results";
-            case "thoughts": return "Thoughts of the last reply";
+            case "searches": return "Tool results";
+            case "thoughts": return "Last thoughts (dropped next)";
             case "formatting": return "Formatting";
             default: return part;
         }
@@ -87,6 +92,8 @@ final class ContextSheet {
             case "files": return Ui.color(c, R.color.hl_num);
             case "searches": return Ui.color(c, R.color.hl_type);
             case "thoughts": return Ui.color(c, R.color.hl_str);
+            case "instructions": return Ui.color(c, R.color.text);
+            case "formatting": return Ui.blend(Ui.color(c, R.color.muted), Ui.color(c, R.color.surface), 0.5f);
             case "reserve": return Ui.color(c, R.color.border);
             case "free": return Ui.color(c, R.color.surface2);
             default: return Ui.color(c, R.color.hl_com);
@@ -135,7 +142,7 @@ final class ContextSheet {
         if (a.chatId == null) {
             fill(body, null, window);
         } else {
-            note(body, "Counting…");
+            note(body, "Counting…"); // the sheet does not jump: the numbers replace this line
             a.call("GET", "/api/chats/" + a.chatId + "/context", null, result -> {
                 if (!dialog.isShowing()) return;
                 fill(body, result, window);
@@ -143,7 +150,7 @@ final class ContextSheet {
             }, failure -> {
                 if (!dialog.isShowing()) return;
                 body.removeAllViews();
-                note(body, failure.status == 404 ? "This server does not give the details yet. Update it to see them."
+                note(body, failure.status == 404 ? "Update the server to see what fills the context."
                         : failure.getMessage());
             });
         }
@@ -161,7 +168,7 @@ final class ContextSheet {
             body.addView(read, Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), 0, Ui.dp(a, 12), 0, 0));
         }
         if (ctx.optBoolean("can_compact") && ctx.optLong("n_ctx", 0) > 0) {
-            TextView now = Ui.button(a, "Make room now: put earlier messages in notes", Ui.PLAIN);
+            TextView now = Ui.button(a, "Shorten the chat with notes", Ui.PLAIN);
             now.setOnClickListener(v -> {
                 dialog.dismiss();
                 a.compact(null);
@@ -174,25 +181,23 @@ final class ContextSheet {
     static void notes(MainActivity a) {
         JSONObject notes = a.chat == null ? null : a.chat.optJSONObject("compaction");
         if (notes == null) return;
-        LinearLayout box = Sheets.sheet(a, "Notes on earlier messages");
+        LinearLayout box = Sheets.sheet(a, "Notes");
         Dialog dialog = Sheets.dialog(box);
         long at = (long) (notes.optDouble("at", 0) * 1000), now = System.currentTimeMillis();
         String when = now - at < 60_000 ? "just now" : android.text.format.DateUtils.getRelativeTimeSpanString(
                 at, now, android.text.format.DateUtils.MINUTE_IN_MILLIS).toString().toLowerCase(java.util.Locale.ROOT);
         String focus = Api.str(notes, "focus");
-        note(box, "Written by the model " + when + ", in place of " + notes.optLong("messages") + " messages: "
-                + Ui.count(notes.optLong("before")) + " → " + Ui.count(notes.optLong("after")) + " tokens in the window"
-                + (notes.optDouble("took", 0) > 0 ? ", in " + Ui.seconds(notes.optDouble("took")) + "." : ".")
-                + (focus == null ? "" : " Asked to attend to: " + focus));
+        note(box, "Replaces " + notes.optLong("messages") + " messages · " + Ui.shortCount(notes.optLong("before")) + " → "
+                + Ui.shortCount(notes.optLong("after")) + " tokens · " + when + (focus == null ? "" : "\nFocus: " + focus));
         MarkdownView text = new MarkdownView(a);
         text.setMarkdown(notes.optString("text"), true);
         box.addView(text, Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), 0, Ui.dp(a, 12), 0, 0));
-        TextView copy = Ui.button(a, "Copy", Ui.PLAIN);
+        TextView copy = Ui.button(a, "Copy notes", Ui.PLAIN);
         copy.setOnClickListener(v -> Ui.copy(a, notes.optString("text")));
         box.addView(copy, Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), 0, Ui.dp(a, 12), 0, 0));
-        TextView drop = Ui.button(a, "Drop the notes", Ui.PLAIN);
-        drop.setOnClickListener(v -> a.confirm("Drop the notes? The model is then given the messages themselves again, as far as they fit.",
-                "Drop", () -> {
+        TextView drop = Ui.button(a, "Delete notes", Ui.DANGER);
+        drop.setOnClickListener(v -> a.confirm("Delete the notes?", "The model reads the messages themselves again, as far as they fit.",
+                "Delete", true, () -> {
                     dialog.dismiss();
                     a.dropNotes();
                 }));
@@ -212,7 +217,7 @@ final class ContextSheet {
         boolean exact = ctx != null && ctx.optBoolean("exact");
 
         LinearLayout card = Ui.column(c);
-        card.setBackground(Ui.round(c, Ui.color(c, R.color.bg), 14, Ui.color(c, R.color.border)));
+        card.setBackground(Ui.round(c, Ui.color(c, R.color.bg), 16));
         card.setPadding(Ui.dp(c, 14), Ui.dp(c, 12), Ui.dp(c, 14), Ui.dp(c, 14));
         LinearLayout head = Ui.row(c);
         TextView title = Ui.text(c, "This chat", 16.5f, R.color.text);
@@ -223,8 +228,8 @@ final class ContextSheet {
         card.addView(head, Ui.lp(Ui.MATCH, Ui.WRAP));
 
         if (window <= 0) {
-            note(card, "The model is not running, so the size of its window is not known."
-                    + (used > 0 ? " This chat holds about " + Ui.count(used) + " tokens." : ""));
+            note(card, "The model is off, so its limit is not known."
+                    + (used > 0 ? " This chat is about " + Ui.count(used) + " tokens." : ""));
         } else {
             long reserve = ctx == null ? 0 : Math.max(0, Math.min(ctx.optLong("reserve", 0), window - used));
             long free = Math.max(0, window - used - reserve);
@@ -249,35 +254,21 @@ final class ContextSheet {
                 JSONObject part = parts.optJSONObject(i);
                 if (part != null) row(card, colors[i], name(part.optString("part")), sizes[i], window);
             }
-            if (reserve > 0) row(card, colors[n], "Kept free for the reply", reserve, window);
-            row(card, color(c, "free"), "Free space", free, window);
+            if (reserve > 0) row(card, colors[n], "Kept for the reply", reserve, window);
+            row(card, color(c, "free"), "Free", free, window);
         }
         body.addView(card, Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), 0, Ui.dp(c, 6), 0, 0));
 
         if (ctx == null) {
-            note(body, "This chat is empty. The parts are listed here after the first reply.");
+            note(body, "The details appear after the first reply.");
             return;
         }
+        // one line about what happens to the oldest messages, only when it has happened or is near
         long leftOut = ctx.optLong("left_out", 0), inNotes = ctx.optLong("notes", 0);
-        if (inNotes > 0) {
-            note(body, "The model works from notes in place of the " + inNotes + " oldest messages. They are still in the chat.");
-        }
-        if (leftOut > 0) {
-            note(body, (leftOut == 1 ? "The oldest message no longer fits and is" : "The " + leftOut + " oldest messages no longer fit and are")
-                    + " left out of what the model reads. They are still in the chat.");
-        } else if (window > 0 && ctx.optBoolean("auto_compact", true)) {
-            note(body, "When the room for a prompt is used up, the model first writes notes on the earlier messages and then "
-                    + "works from those and the newest messages. Every message stays in the chat.");
-        } else if (window > 0) {
-            note(body, "When the window fills up, the oldest messages are left out of what the model reads. They stay in the chat. "
-                    + "Settings can have the model write notes on them instead.");
-        }
-        boolean thoughts = false;
-        for (int i = 0; i < parts.length(); i++) {
-            JSONObject part = parts.optJSONObject(i);
-            thoughts |= part != null && "thoughts".equals(part.optString("part"));
-        }
-        if (thoughts) note(body, "Thoughts are not sent again with your next message, so that room comes back.");
-        if (!exact && used > 0 && window > 0) note(body, "These sizes are estimates until the reply is finished.");
+        if (leftOut > 0) note(body, (leftOut == 1 ? "The oldest message no longer fits" : "The " + leftOut + " oldest messages no longer fit") + ", so the model doesn't see "
+                + (leftOut == 1 ? "it." : "them."));
+        else if (inNotes > 0) note(body, "The model reads notes in place of the " + inNotes + " oldest messages.");
+        else if (window > 0 && used > window * 0.6) note(body, ctx.optBoolean("auto_compact", true) ? "When it is full, the model writes notes on earlier messages."
+                : "When it is full, the model stops seeing the oldest messages.");
     }
 }

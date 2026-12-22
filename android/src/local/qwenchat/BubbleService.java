@@ -15,7 +15,6 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.WindowManager;
-import android.view.animation.DecelerateInterpolator;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 
@@ -34,6 +33,7 @@ public final class BubbleService extends Service {
     private static final int BOX = 66, CIRCLE = 54, TARGET = 60;
 
     private WindowManager wm;
+    private Context look; // this service in the theme's light or dark
     private Prefs prefs;
     private FrameLayout box, targetBox;
     private View dot;
@@ -71,6 +71,7 @@ public final class BubbleService extends Service {
     public void onCreate() {
         super.onCreate();
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+        look = Theme.wrap(this);
         prefs = ((App) getApplication()).prefs;
     }
 
@@ -147,22 +148,40 @@ public final class BubbleService extends Service {
     private boolean build() {
         box = new FrameLayout(this);
         FrameLayout circle = new FrameLayout(this);
-        ring = new Glow.Ring(this, Ui.color(this, R.color.surface), -1);
+        ring = new Glow.Ring(look, Ui.color(look, R.color.surface), -1);
         circle.setBackground(ring);
         circle.setElevation(dp(6));
         ImageView mark = new ImageView(this);
         mark.setImageResource(R.drawable.ic_stat);
-        mark.setColorFilter(Ui.color(this, R.color.accent));
+        mark.setColorFilter(Ui.color(look, R.color.accent));
         circle.addView(mark, new FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER));
         dot = new View(this);
-        dot.setBackground(Ui.round(this, Ui.color(this, R.color.accent), 6, Ui.color(this, R.color.surface)));
+        dot.setBackground(Ui.round(look, Ui.color(look, R.color.accent), 6, Ui.color(look, R.color.surface)));
         dot.setVisibility(View.GONE);
         dot.setElevation(dp(7));
         box.addView(circle, new FrameLayout.LayoutParams(dp(CIRCLE), dp(CIRCLE), Gravity.CENTER));
         FrameLayout.LayoutParams dotAt = new FrameLayout.LayoutParams(dp(12), dp(12), Gravity.TOP | Gravity.END);
         dotAt.setMargins(0, dp(7), dp(7), 0);
         box.addView(dot, dotAt);
-        box.setContentDescription("Chat bubble. Tap to open, drag to the bottom to remove.");
+        // a screen reader opens it with a double tap and removes it from its menu of actions, without the drag
+        box.setClickable(true);
+        box.setOnClickListener(v -> open());
+        box.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+            @Override
+            public void onInitializeAccessibilityNodeInfo(View host, android.view.accessibility.AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(host, info);
+                info.setClassName("android.widget.Button");
+                info.addAction(new android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction(
+                        android.view.accessibility.AccessibilityNodeInfo.ACTION_DISMISS, "Remove"));
+            }
+
+            @Override
+            public boolean performAccessibilityAction(View host, int action, android.os.Bundle args) {
+                if (action != android.view.accessibility.AccessibilityNodeInfo.ACTION_DISMISS) return super.performAccessibilityAction(host, action, args);
+                leave();
+                return true;
+            }
+        });
 
         at = window(dp(BOX));
         at.x = edgeX(prefs.bubbleRight());
@@ -183,24 +202,35 @@ public final class BubbleService extends Service {
         box.setScaleX(0.4f);
         box.setScaleY(0.4f);
         box.setAlpha(0f);
-        box.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(180).start();
+        box.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(Motion.IN).setInterpolator(Motion.ARRIVE).start();
         return true;
+    }
+
+    /** Removed by hand: it shrinks away. */
+    private void leave() {
+        if (box == null || !Motion.on()) {
+            stopSelf();
+            return;
+        }
+        box.setOnTouchListener(null);
+        box.animate().scaleX(0.3f).scaleY(0.3f).alpha(0f).setDuration(Motion.QUICK).setInterpolator(Motion.LEAVE).withEndAction(this::stopSelf).start();
     }
 
     private void showTarget(boolean show) {
         if (show == (targetBox != null)) return;
         if (!show) {
-            wm.removeView(targetBox);
+            FrameLayout gone = targetBox;
             targetBox = null;
             overTarget = false;
+            gone.animate().alpha(0f).translationY(dp(24)).setDuration(Motion.QUICK).setInterpolator(Motion.LEAVE).withEndAction(() -> wm.removeView(gone)).start();
             return;
         }
         targetBox = new FrameLayout(this);
         ImageView cross = new ImageView(this);
         cross.setImageResource(R.drawable.ic_close);
-        cross.setColorFilter(Ui.color(this, R.color.text));
+        cross.setColorFilter(Ui.color(look, R.color.text));
         cross.setPadding(dp(16), dp(16), dp(16), dp(16));
-        cross.setBackground(Ui.round(this, Ui.color(this, R.color.surface), TARGET / 2f, Ui.color(this, R.color.border)));
+        cross.setBackground(Ui.round(look, Ui.color(look, R.color.surface), TARGET / 2f, Ui.color(look, R.color.border)));
         targetBox.addView(cross, new FrameLayout.LayoutParams(dp(TARGET), dp(TARGET), Gravity.CENTER));
         WindowManager.LayoutParams p = window(dp(TARGET + 24));
         p.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
@@ -208,6 +238,9 @@ public final class BubbleService extends Service {
         p.y = dp(20);
         try {
             wm.addView(targetBox, p);
+            targetBox.setAlpha(0f);
+            targetBox.setTranslationY(dp(24));
+            targetBox.animate().alpha(1f).translationY(0).setDuration(Motion.OUT).setInterpolator(Motion.ARRIVE).start();
         } catch (RuntimeException e) {
             targetBox = null;
         }
@@ -260,8 +293,8 @@ public final class BubbleService extends Service {
                 case MotionEvent.ACTION_CANCEL: {
                     boolean remove = moved && nearTarget();
                     showTarget(false);
-                    if (!moved && e.getActionMasked() == MotionEvent.ACTION_UP) open();
-                    else if (remove) stopSelf();
+                    if (!moved && e.getActionMasked() == MotionEvent.ACTION_UP) v.performClick();
+                    else if (remove) leave();
                     else settle();
                     return true;
                 }
@@ -285,8 +318,8 @@ public final class BubbleService extends Service {
             return;
         }
         settle = ValueAnimator.ofInt(at.x, target);
-        settle.setDuration(200);
-        settle.setInterpolator(new DecelerateInterpolator());
+        settle.setDuration(Motion.IN);
+        settle.setInterpolator(Motion.ARRIVE);
         settle.addUpdateListener(a -> {
             if (box == null) return;
             at.x = (int) a.getAnimatedValue();
@@ -301,7 +334,7 @@ public final class BubbleService extends Service {
         try {
             startActivity(intent);
         } catch (RuntimeException e) {
-            Ui.toast(this, "The chat is in the app.");
+            Ui.toast(this, "Open the app to see the chat.");
         }
         stopSelf();
     }
@@ -312,6 +345,7 @@ public final class BubbleService extends Service {
         if (box == null) return;
         // turned, or light and dark swapped: build it again in its place
         boolean wasWorking = working;
+        look = Theme.wrap(this);
         remove();
         if (build()) setWorking(wasWorking);
         else stopSelf();

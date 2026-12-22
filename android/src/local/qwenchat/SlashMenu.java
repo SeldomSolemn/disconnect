@@ -2,16 +2,10 @@ package local.qwenchat;
 
 import android.animation.ValueAnimator;
 import android.content.Context;
-import android.graphics.Typeface;
-import android.text.SpannableString;
-import android.text.Spanned;
-import android.text.style.ForegroundColorSpan;
-import android.view.Gravity;
-import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.animation.DecelerateInterpolator;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -21,21 +15,22 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * The list of commands that comes up while a "/" line is typed. It floats over the conversation,
- * right above the message box, so nothing on the screen moves when it comes or goes. The first
- * row is marked: the Enter key and the send button take it. Back, Escape or a touch beside the
- * list puts it away while the text stays; it is offered again at the next part of the command,
- * or when the message box is tapped.
+ * The list of commands that comes up while a "/" line is typed. It is the upper part of the message box itself: the
+ * box grows to hold it and the conversation makes room. Each row says what it does; the command that does it stands
+ * at the end. The first row is marked: the Enter key and the send button take it. Back, Escape or a touch on the
+ * conversation puts the list away while the text stays; it is offered again at the next part of the command, or when
+ * the message box is tapped.
  */
 final class SlashMenu {
-    private static final float ROW_DP = 54;
-    private static final float MOST_ROWS = 4.6f; // a cut-off row at the edge shows that there is more
+    private static final float ROW_DP = 48;
+    private static final float MOST_ROWS = 5.5f; // a cut-off row at the edge shows that there is more
 
     private final Context c;
-    private final FrameLayout host;
-    private final FrameLayout card;
+    private final View room;
+    private final FrameLayout box;
     private final ScrollView scroll;
-    private final LinearLayout rows;
+    private final LinearLayout inside, rows;
+    private final TextView heading;
     private final List<Row> pool = new ArrayList<>();
     private List<Commands.Item> items = new ArrayList<>();
     private int selected;
@@ -46,49 +41,43 @@ final class SlashMenu {
 
     private static final class Row {
         LinearLayout box;
-        TextView title, hint;
+        ImageView icon, check;
+        TextView title, hint, command;
     }
 
-    SlashMenu(Context c, FrameLayout host) {
+    /** {@code room}: the view above the message box, which gives the list its space. */
+    SlashMenu(Context c, View room) {
         this.c = c;
-        this.host = host;
-        card = new FrameLayout(c);
-        card.setBackground(Ui.round(c, Ui.color(c, R.color.surface), 16, Ui.color(c, R.color.border)));
-        card.setClipToOutline(true);
-        card.setElevation(Ui.dp(c, 8));
-        card.setVisibility(View.GONE);
-        card.setClickable(true); // a touch between two rows is not a touch on the conversation
+        this.room = room;
+        box = new FrameLayout(c);
+        box.setVisibility(View.GONE);
+        inside = Ui.column(c);
+        heading = Rows.title(c, "");
+        heading.setPadding(Ui.dp(c, 16), Ui.dp(c, 10), Ui.dp(c, 16), Ui.dp(c, 4));
+        inside.addView(heading);
         scroll = new ScrollView(c);
-        scroll.setVerticalScrollBarEnabled(true);
         scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
         rows = Ui.column(c);
-        rows.setPadding(Ui.dp(c, 5), Ui.dp(c, 5), Ui.dp(c, 5), Ui.dp(c, 5));
+        rows.setPadding(Ui.dp(c, 6), Ui.dp(c, 6), Ui.dp(c, 6), Ui.dp(c, 4));
         scroll.addView(rows, new FrameLayout.LayoutParams(Ui.MATCH, Ui.WRAP));
-        card.addView(scroll, new FrameLayout.LayoutParams(Ui.MATCH, Ui.MATCH));
-        host.addView(card, new FrameLayout.LayoutParams(Ui.MATCH, 0, Gravity.BOTTOM));
+        inside.addView(scroll, Ui.lp(Ui.MATCH, 0, 1));
+        View line = new View(c);
+        line.setBackgroundColor(Ui.color(c, R.color.border));
+        inside.addView(line, Ui.lp(Ui.MATCH, Math.max(1, Ui.dp(c, 0.7f))));
+        box.addView(inside, new FrameLayout.LayoutParams(Ui.MATCH, Ui.MATCH));
         // the keyboard coming or going changes how much room there is
-        host.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
-            if (shown && (b - t != ob - ot || r - l != or - ol)) host.post(() -> { if (shown) fit(false); });
+        room.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            boolean moving = resize != null && resize.isRunning();
+            if (shown && !moving && (b - t != ob - ot || r - l != or - ol)) room.post(() -> { if (shown) fit(false); });
         });
     }
 
-    /** Left and right edges, in step with the message box below. */
-    void setSides(int left, int right) {
-        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) card.getLayoutParams();
-        lp.setMargins(left, Ui.dp(c, 8), right, Ui.dp(c, 2));
-        card.setLayoutParams(lp);
+    View view() {
+        return box;
     }
 
     boolean shown() {
         return shown;
-    }
-
-    /** Whether a touch at this place of the screen is on the list. */
-    boolean covers(MotionEvent e) {
-        if (!shown) return false;
-        int[] at = new int[2];
-        card.getLocationOnScreen(at);
-        return e.getRawX() >= at[0] && e.getRawX() < at[0] + card.getWidth() && e.getRawY() >= at[1] && e.getRawY() < at[1] + card.getHeight();
     }
 
     private static String stageOf(String text) {
@@ -108,20 +97,22 @@ final class SlashMenu {
         }
         items = found;
         selected = 0; // what was typed changed what is offered: the best match is on top, and marked
-        String typed = text.toLowerCase(Locale.ROOT);
+        String about = Commands.heading(stage);
+        heading.setText(about);
+        heading.setVisibility(about.isEmpty() ? View.GONE : View.VISIBLE);
         for (int i = 0; i < items.size(); i++) {
             Row row = i < pool.size() ? pool.get(i) : add();
             Commands.Item item = items.get(i);
-            SpannableString title = new SpannableString(item.title);
-            if (item.title.toLowerCase(Locale.ROOT).startsWith(typed) && typed.length() > 1) {
-                title.setSpan(new ForegroundColorSpan(Ui.color(c, R.color.accent)), 0, typed.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            }
-            row.title.setText(title);
+            row.icon.setVisibility(item.icon == 0 ? View.GONE : View.VISIBLE);
+            if (item.icon != 0) row.icon.setImageResource(item.icon);
+            row.title.setText(item.title);
             row.title.setTextColor(Ui.color(c, item.run == null ? R.color.muted : R.color.text));
             row.hint.setText(item.hint);
             row.hint.setVisibility(item.hint == null || item.hint.isEmpty() ? View.GONE : View.VISIBLE);
+            row.command.setText("name".equals(stage) ? item.command : "");
+            row.check.setVisibility(item.on ? View.VISIBLE : View.GONE);
             row.box.setVisibility(View.VISIBLE);
-            row.box.setContentDescription(item.title + ". " + item.hint);
+            row.box.setContentDescription(item.title + (item.hint == null || item.hint.isEmpty() ? "" : ", " + item.hint) + (item.on ? ", chosen now" : ""));
             int index = i;
             row.box.setOnClickListener(item.run == null ? null : v -> take(index));
             row.box.setClickable(item.run != null);
@@ -129,32 +120,31 @@ final class SlashMenu {
         for (int i = items.size(); i < pool.size(); i++) pool.get(i).box.setVisibility(View.GONE);
         mark();
         scroll.scrollTo(0, 0);
-        if (shown) {
-            fit(true);
-            return;
-        }
         shown = true;
-        fit(false);
-        card.animate().cancel();
-        card.setVisibility(View.VISIBLE);
-        card.setAlpha(0f);
-        card.setTranslationY(Ui.dp(c, 12));
-        card.animate().alpha(1f).translationY(0).setDuration(170).setInterpolator(new DecelerateInterpolator(1.6f)).withEndAction(null).start();
+        fit(true);
     }
 
     private Row add() {
         Row row = new Row();
-        row.box = Ui.column(c);
-        row.box.setPadding(Ui.dp(c, 12), Ui.dp(c, 8), Ui.dp(c, 12), Ui.dp(c, 8));
+        row.box = Ui.row(c);
+        row.box.setPadding(Ui.dp(c, 10), Ui.dp(c, 5), Ui.dp(c, 12), Ui.dp(c, 5));
         row.box.setMinimumHeight(Ui.dp(c, ROW_DP));
-        row.box.setGravity(Gravity.CENTER_VERTICAL);
+        Ui.tappable(row.box);
+        row.icon = Ui.icon(c, R.drawable.ic_tools, R.color.muted);
+        row.box.addView(row.icon, Ui.margins(Ui.lp(Ui.dp(c, 20), Ui.dp(c, 20)), 0, 0, Ui.dp(c, 14), 0));
+        LinearLayout words = Ui.column(c);
         row.title = Ui.text(c, "", 15.5f, R.color.text);
-        row.title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         Ui.singleLine(row.title);
-        row.box.addView(row.title, Ui.lp(Ui.MATCH, Ui.WRAP));
-        row.hint = Ui.text(c, "", 13.5f, R.color.muted);
+        words.addView(row.title, Ui.lp(Ui.MATCH, Ui.WRAP));
+        row.hint = Ui.text(c, "", 13, R.color.muted);
         Ui.singleLine(row.hint);
-        row.box.addView(row.hint, Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), 0, Ui.dp(c, 1), 0, 0));
+        words.addView(row.hint, Ui.lp(Ui.MATCH, Ui.WRAP));
+        row.box.addView(words, Ui.lp(0, Ui.WRAP, 1));
+        row.command = Ui.text(c, "", 13.5f, R.color.muted);
+        Ui.singleLine(row.command);
+        row.box.addView(row.command, Ui.margins(Ui.lp(Ui.WRAP, Ui.WRAP), Ui.dp(c, 10), 0, 0, 0));
+        row.check = Ui.icon(c, R.drawable.ic_check, R.color.accent);
+        row.box.addView(row.check, Ui.margins(Ui.lp(Ui.dp(c, 20), Ui.dp(c, 20)), Ui.dp(c, 10), 0, 0, 0));
         rows.addView(row.box, Ui.lp(Ui.MATCH, Ui.WRAP));
         pool.add(row);
         return row;
@@ -163,47 +153,51 @@ final class SlashMenu {
     private void mark() {
         for (int i = 0; i < items.size() && i < pool.size(); i++) {
             boolean on = i == selected && items.get(i).run != null;
-            pool.get(i).box.setBackground(Ui.ripple(c, on ? Ui.round(c, Ui.color(c, R.color.surface2), 11) : null, 11));
+            pool.get(i).box.setBackground(Ui.ripple(c, on ? Ui.round(c, Ui.color(c, R.color.surface2), 14) : null, 14));
         }
     }
 
     /** Gives the list the height its rows need, up to a few rows and to the room there is. */
     private void fit(boolean animated) {
-        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) card.getLayoutParams();
-        int width = host.getWidth() - lp.leftMargin - lp.rightMargin;
+        int width = ((View) box.getParent()).getWidth();
         if (width <= 0) width = c.getResources().getDisplayMetrics().widthPixels;
-        rows.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-        int room = host.getHeight() - lp.topMargin - lp.bottomMargin;
+        int exact = View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY), any = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED);
+        rows.measure(exact, any);
+        heading.measure(exact, any);
+        int head = heading.getVisibility() == View.GONE ? 0 : heading.getMeasuredHeight();
+        int now = box.getVisibility() == View.VISIBLE ? box.getHeight() : 0;
         int most = Math.round(Ui.dp(c, ROW_DP) * MOST_ROWS) + rows.getPaddingTop();
-        int want = Math.min(rows.getMeasuredHeight(), most);
-        if (room > 0) want = Math.min(want, room);
+        if (room.getHeight() > 0) most = Math.min(most, Math.round((room.getHeight() + now) * 0.75f) - head);
+        to(Math.min(rows.getMeasuredHeight() + Ui.dp(c, 1), Math.max(most, Ui.dp(c, ROW_DP))) + head, animated);
+    }
+
+    private void to(int want, boolean animated) {
         if (resize != null) resize.cancel();
-        int from = card.getHeight();
-        if (!animated || from <= 0 || from == want || card.getVisibility() != View.VISIBLE) {
-            if (lp.height != want) {
-                lp.height = want;
-                card.setLayoutParams(lp);
-            }
+        int from = box.getVisibility() == View.VISIBLE ? box.getLayoutParams().height : 0;
+        box.setVisibility(View.VISIBLE);
+        if (!animated || !Motion.on() || from == want) {
+            height(want);
             return;
         }
-        resize = ValueAnimator.ofInt(from, want);
-        resize.setDuration(140);
-        resize.setInterpolator(new DecelerateInterpolator(1.4f));
-        resize.addUpdateListener(a -> {
-            ViewGroup.LayoutParams now = card.getLayoutParams();
-            now.height = (Integer) a.getAnimatedValue();
-            card.setLayoutParams(now);
-        });
+        resize = ValueAnimator.ofInt(Math.max(0, from), want);
+        resize.setDuration(want == 0 ? 130 : 180);
+        resize.setInterpolator(want == 0 ? Motion.MOVE : Motion.ARRIVE);
+        resize.addUpdateListener(a -> height((Integer) a.getAnimatedValue()));
         resize.start();
+    }
+
+    private void height(int height) {
+        ViewGroup.LayoutParams p = box.getLayoutParams();
+        box.setVisibility(height == 0 && !shown ? View.GONE : View.VISIBLE);
+        if (p.height == height) return;
+        p.height = height;
+        box.setLayoutParams(p);
     }
 
     private void hide() {
         if (!shown) return;
         shown = false;
-        if (resize != null) resize.cancel();
-        card.animate().cancel();
-        card.animate().alpha(0f).translationY(Ui.dp(c, 8)).setDuration(110).setInterpolator(new DecelerateInterpolator())
-                .withEndAction(() -> { if (!shown) card.setVisibility(View.GONE); }).start();
+        to(0, true);
     }
 
     /** The user put the list away. The text stays; the list is not offered again for this part of the command. */
@@ -225,14 +219,14 @@ final class SlashMenu {
         if (!shown || items.isEmpty()) return;
         selected = (selected + by + items.size()) % items.size();
         mark();
-        View box = pool.get(selected).box;
-        if (box.getTop() < scroll.getScrollY()) scroll.smoothScrollTo(0, box.getTop() - rows.getPaddingTop());
-        else if (box.getBottom() > scroll.getScrollY() + scroll.getHeight()) scroll.smoothScrollTo(0, box.getBottom() + rows.getPaddingBottom() - scroll.getHeight());
+        View row = pool.get(selected).box;
+        if (row.getTop() < scroll.getScrollY()) scroll.smoothScrollTo(0, row.getTop() - rows.getPaddingTop());
+        else if (row.getBottom() > scroll.getScrollY() + scroll.getHeight()) scroll.smoothScrollTo(0, row.getBottom() + rows.getPaddingBottom() - scroll.getHeight());
     }
 
-    /** What the marked row would put in the message box; null when the list is not up. */
+    /** The command of the marked row; null when the list is not up. */
     String marked() {
-        return shown && selected < items.size() ? items.get(selected).title : null;
+        return shown && selected < items.size() ? items.get(selected).command : null;
     }
 
     /** Takes the marked row. False when the list is not up or the row is only a hint. */

@@ -49,7 +49,8 @@ with the same key. Without the key the app has to be removed and installed again
 removes its stored session and certificate.
 
 `build.sh` also runs `check-api.py`, which reads the finished `classes.dex` and fails the build if
-anything in it calls an Android API newer than the oldest supported version.
+anything in it calls an Android API newer than the oldest supported version. After changing a colour run
+`python3 check-contrast.py`: text has to keep a contrast of 4.5 on every surface of every theme.
 
 For a new version raise `NAME` and `CODE` in `src/local/qwenchat/Version.java`.
 
@@ -105,7 +106,7 @@ against a hash, from github.com/ARM-software/kleidiai), into `build/native/deps`
   known phones.
 - What the attention layers remember is kept in 8 bits a number (`type_k`, `type_v` = `Q8_0`, with llama.cpp's
   flash attention, which that needs): half the memory of the default. A model that cannot have it gets 16.
-- "Details" under the loaded model in the model sheet shows all of this: the library that was picked,
+- "Show details" under the loaded model in the model sheet shows all of this: the library that was picked,
   whether it has KleidiAI, the threads and their cores, each group of cores with its top frequency, and the
   speed of the reply being written or of the last one. It is shown there and goes nowhere else.
 - Every library is linked for 16 KB memory pages (`max-page-size=16384`), which Android 15 and later can
@@ -188,9 +189,13 @@ To try it at the desk without any proxy:
 
 ## Using it
 
+- **Look.** Settings → Appearance: seven themes (Indigo, the default; Wallpaper, which takes the phone's
+  colours on Android 12 and later; Mono; Ocean; Forest; Ember; Orchid), each light, dark or as the phone has
+  it, and "Pure black" for dark screens. The assistant panel and the bubble follow. Animations stop when
+  Android's own setting turns them off.
 - **Commands.** A line that starts with `/` and a known name is a command. While it is typed, the
-  matching ones float in a list above the message box, the best match marked: tap one, or take the
-  marked one with Enter or the send button. Back, or a touch beside the list, puts it away and
+  matching ones are listed by what they do inside the message box, the best match marked: tap one, or take
+  the marked one with Enter or the send button. Back, or a touch beside the list, puts it away and
   leaves what was typed; a tap on the message box brings it back. The commands: `/new`, `/model [short|everyday|desk|full|off]`, `/think [level]`, `/instructions [text|clear]`,
   `/web [ask|on|off]`, `/tools`, `/skill name`, `/context`, `/compact [what to attend to]`, `/redo`, `/stop`, `/prompts`, `/voice`. Anything else that starts with `/` (a path, say) is sent as a message.
 - **Voice.** The microphone in the message box. Hold it and talk; let go, and what you said is sent. Or tap it
@@ -212,18 +217,18 @@ To try it at the desk without any proxy:
 - **Files.** The paperclip, or "Share" from another app, attaches text files (UTF-8, up to 1 MB each,
   20 per message). They are sent to the model as named blocks in front of the message; the chat shows
   their names. Images and PDFs are not supported.
-- **Web search.** If the server allows it, "Web: off" under the message box (or `/web ask`) lets the
+- **Web search.** If the server allows it, "Tools" in the message box → Web search (or `/web ask`) lets the
   model ask to search the web in that chat. Its request is shown with the exact words; nothing is
-  searched until you tap Allow. "Always in this chat" (or `/web on`) stops the asking for that chat.
-  If the app is off the screen, a notification says the model is asking. Each search is listed under
+  searched until you tap Allow. "Don't ask again in this chat" (or `/web on`) stops the asking for that chat.
+  If the app is off the screen, a notification says the model is asking. Each search is a line in
   the reply; tap it for the sources. The search is made by your server, not by the phone.
-- **Tools.** "Tools" under the message box (or `/tools`) lists what your server offers the model:
+- **Tools.** "Tools" in the message box (or `/tools`) lists what your server offers the model:
   web search, running code, skills, tool servers. Each is Off, Ask first or Allow for the open chat;
   Settings → "Tools in new chats" chooses what a new chat starts with (nothing, until you choose).
   With "Ask first" the reply waits and shows what the model wants to do before it happens: the whole script
-  for a code run, the values passed for a tool. "Always in this chat" stops the asking for code in
+  for a code run, the values passed for a tool. "Don't ask again" stops the asking for code in
   that chat; for a tool server it covers only the one tool you were asked about, and the sheet
-  shows which tools no longer ask, with "Ask again". Every call is listed under the reply; tap it
+  shows which tools no longer ask, with "Ask again". Every call is a line in the reply; tap it
   for what was run or passed and what came back.
 - **Running code.** Scripts run on your server in a box with no network and none of your files
   (the main README says exactly what the box is). The phone runs nothing.
@@ -234,9 +239,11 @@ To try it at the desk without any proxy:
   beside Stop: it waits above the message box and is sent when the reply is done. "Send now" on a
   waiting message (or a long press on the send button) ends the reply where it is and sends it
   at once; the cross takes it back into the message box. Stopping a reply holds what is waiting.
-- **Pins.** Long-press a chat in the list (or open the chat's sheet) to pin it; pinned chats stay
-  at the top of the list.
-- **Context.** Tap the context figure under the message box (or `/context`) to see what fills the
+- **The list of chats.** The button at the top left, or a swipe from the left edge. The search field finds
+  chats by name. ⋮ at the end of a row, or a long press on it, has Pin, Rename and Delete; pinned chats stay
+  at the top. The open chat has the same menu at the top right. A chat's work folder for code runs is
+  deleted with it.
+- **Context.** Tap the ring in the message box (or `/context`) to see what fills the
   model's window: instructions, your messages, attached files, replies, web search results, the
   thoughts of the last reply, and what is left. The sizes are counted by the model's own tokenizer.
 - **Long conversations.** When a conversation no longer fits, the model writes notes on its older
@@ -251,15 +258,16 @@ To try it at the desk without any proxy:
   the first time: approximate, or precise when exact coordinates are chosen. On most phones Android's own
   network location is a Google service; that is the phone's doing and can be turned off in Android's settings
   ("Location accuracy"), after which satellites are used.
-- **A model on this phone.** The state at the top opens the model sheet. Its two tabs, *This phone* and
-  *Desktop server*, choose which of the two answers new messages, and show that side's panel; the dot on a tab
-  is filled while that side's model is loaded. Neither model is stopped by choosing the other. *This phone*:
-  the files that are installed, the one in use first with Load or Unload, the size of its context, Delete,
-  and one line such as "Loaded · 5.7 tok/s · 8k ctx · 5.40 GB" with the full figures behind "Details"; under
+- **A model on this phone.** The model's name at the top opens the model sheet. Its two tabs, *This phone* and
+  *Desktop*, choose which of the two answers new messages, and show that side's panel. Neither model is
+  stopped by choosing the other. *This phone*:
+  the files that are installed, the one in use marked, with Load or Unload, the size of its context,
+  and one line such as "Loaded · 5.7 tok/s · 8k ctx · 5.40 GB" with the full figures behind "Show details"
+  (Delete is behind ⋮); under
   them the models your server offers (the main README says where their files go) with Download, and
-  "Import .gguf" for a file you already have. A download goes on while the app is off the screen, continues
+  "Import a .gguf file" for one you already have. A download goes on while the app is off the screen, continues
   where it stopped after a break, and is checked against its SHA-256 before the file is used; a file that does
-  not match is deleted. The file is kept in the app's own storage. *Desktop server*: its state in a line, the
+  not match is deleted. The file is kept in the app's own storage. *Desktop*: its state in a line, the
   graphics memory, and its models and modes. With no model on the phone yet, the phone's tab still opens, and
   the desktop server goes on answering until there is one.
   - Both models can be loaded at once, and the choice can change in the middle of a chat: each message goes to
@@ -280,8 +288,8 @@ To try it at the desk without any proxy:
     last seen). While *Clock* is on in its tools, each of your messages is given to it with a first line that
     says when it was sent, like `[Monday, 21 December 2026, 08:15, Europe/Berlin]`, so it knows the day and the
     time without asking; the line is not shown in the chat and not stored with the message. Nothing else is
-    put in front of it. "Thinking" under the message box is On or Off for it.
-  - Its tools ("Tools" under the message box while it is chosen) are the phone's own choices, for every chat:
+    put in front of it. "Thinking" in the message box is On or Off for it.
+  - Its tools ("Tools" in the message box while it is chosen) are the phone's own choices, for every chat:
     the *location* (coordinates and time zone, rounded to about a kilometre unless exact
     coordinates are chosen; nothing is looked up); *web search*, made by your server; and *Ask the desktop
     model*, with which the phone's model puts a question to the model on your server and works with the answer.
@@ -309,9 +317,9 @@ To try it at the desk without any proxy:
     *phone call*, and write a *text message*. All six start as "Ask first", and the question shows exactly
     what would be done: "Set timer: 10 minutes (Pasta)", "Alarm: 6:30 AM", "Call Andrew (+1-555-0100)",
     "Text Andrew (+1-555-0100): On my way". A call and a message are asked about every time; there is no
-    "Always in this chat" for them. Android's own permission is asked for only when a call you allowed needs
+    "Don't ask again" for them. Android's own permission is asked for only when a call you allowed needs
     it. Without the permission to place calls, the dialer opens with the number and you press call. A message
-    is written into the messaging app for you to send, unless "Direct SMS send" is turned on under *Text
+    is written into the messaging app for you to send, unless "Send without the messaging app" is turned on under *Text
     messages* in the tools sheet and Android has given the permission; Android 15 and later may refuse that
     to an app that did not come from a store until "Allow restricted settings" is chosen for it. These are
     done while the app is on the screen: a tool set to "Allow" waits until you open the app.
@@ -320,11 +328,9 @@ To try it at the desk without any proxy:
     were attached to earlier messages of a server's chat are not shown to the phone's model.
   - Signed out, or never signed in again after the server was moved? With a model on the phone the app still
     opens; "Sign in" is in the model sheet.
-- **A sleeping model.** If the model server unloads the model when idle, the chip at the top says
+- **A sleeping model.** If the model server unloads the model when idle, the line at the top says
   "asleep". Send as usual: the reply shows "Waking the model…" until it is loaded again. Looking at
   chats, the model sheet or the context sheet does not wake it.
-- **Deleting chats.** The cross at the end of a row in the list of chats, or a long press on the row.
-  A chat's work folder for code runs is deleted with it.
 - **Assistant.** The app can be the phone's digital assistant (Android Settings → Apps → Default
   apps → Digital assistant app; the app's own Settings say whether it is, and open that page). The
   assistant gesture then brings up a message box that floats above the bottom edge, over whatever
@@ -348,7 +354,7 @@ To try it at the desk without any proxy:
     can use a lower one and be answered sooner.
   - *Clipboard.* When there is text on the clipboard, "Paste clipboard" appears above the box. The
     panel only asks Android whether there is text; the text is read when you tap.
-  - *Bubble (off by default).* Settings → Assistant panel → "Tap beside the panel". With it on, a tap
+  - *Bubble (off by default).* Settings → Assistant panel → "Keep chats as a bubble". With it on, a tap
     beside the panel keeps a chat that has something in it as a small bubble at the edge of the
     screen: its ring turns while the reply is being written and a dot appears when there is
     something to read. A tap brings the panel back with the same chat; drag the bubble to move it,
@@ -385,7 +391,7 @@ That build is debuggable and is not meant for the phone.
       MessageView.java    one message: bubble, thoughts, notes, actions
       MarkdownView.java   Markdown as native views, redrawn block by block while a reply streams
       Highlighter.java    small code colourer
-      Sheets.java         model, chat, settings and saved-prompt panels
+      Sheets.java         model, tools, settings, appearance and saved-prompt sheets
       ContextSheet.java   what fills the context window, part by part
       AssistActivity.java the panel shown over other apps when this is the phone's assistant
       BubbleService.java  the panel put away as a bubble at the edge of the screen (optional)
@@ -409,7 +415,13 @@ That build is debuggable and is not meant for the phone.
       Speakable.java      an answer as words to say: sentence by sentence, without markup and code, numbers written out
       VoiceFiles.java     the voice's three files: which ones, download, check
       VoiceSheet.java     the voice sheet: files, hands-free, which voice, the last timings
-      Ui.java  Msg.java  Version.java
+      SlashMenu.java      the list of commands inside the message box
+      Theme.java          the themes, light and dark, pure black
+      Ui.java             buttons, chips, icons and text, all in one look
+      Rows.java           the rows, switches and choices sheets are made of
+      Menu.java  Ask.java the small menu beside what was tapped; the question before something is done
+      Motion.java         how things come, go and move, and nothing at all when Android's animations are off
+      Msg.java  Version.java
     native/               engine.cpp, cores.h, llama_jni.cpp, CMakeLists.txt: llama.cpp for the phone (see Build)
                           voice.cpp, voice_jni.cpp: whisper.cpp and the Phonon voice
     tests/                small programs that try the parts without Android in them on this computer:
