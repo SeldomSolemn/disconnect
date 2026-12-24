@@ -20,11 +20,13 @@ from .inputs import INPUTS, make_input
 from .vad import VADS
 from .llm import LLM
 from .session import Session
+from .stack import ModelStarter, ModelUnavailable
 from .tts import TTS, make_tts
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FILLER_DIR = os.path.join(HERE, "fillers")
 DEFAULT_PRESET = os.path.join(os.path.dirname(HERE), "presets", "voice.md")
+LAUNCHER_DEFAULT = os.path.expanduser("~/.local/bin/qwen-stack")
 
 
 def load_preset(path):
@@ -101,6 +103,21 @@ async def duplex_ws(request):
             return make_input(input_name, cb, llm_url=cfg["llm"])
         return make_input(input_name, cb, llm_url=cfg["llm"], **stage_kw)
 
+    # the voice model: started, waited for, or swapped to from another qwen-stack mode, before the call begins.
+    # Until "ready" the phone stays on "Connecting…"; a refusal is an "error" message, which it shows.
+    starter = request.app.get("stack")
+    if starter is not None:
+        try:
+            action = await starter.ensure()
+            await warm_preset(request.app, starter, action)
+        except ModelUnavailable as exc:
+            print(f"call refused: {exc}", flush=True)
+            await send_json({"type": "error", "message": str(exc)})
+            await ws.close()
+            return ws
+        if ws.closed:
+            return ws
+
     try:
         session = Session(send_json, send_audio, input_factory, tts, request.app["llm"],
                           fillers=request.app["fillers"], opts=opts)
@@ -138,7 +155,9 @@ async def health(request):
                               "reasoning_effort": cfg["reasoning_effort"], "max_tokens": cfg["max_tokens"],
                               "speculate": cfg["session"].get("speculate"),
                               "preset": {"name": cfg.get("preset_name"), "path": cfg.get("preset_path"),
-                                         "text": cfg.get("preset_text"), "warm": cfg.get("warm_result")}})
+                                         "text": cfg.get("preset_text"), "warm": cfg.get("warm_result")},
+                              "auto_model": ({"enabled": True, "last": request.app["stack"].last}
+                                             if request.app.get("stack") else {"enabled": False})})
 
 
 async def preset(request):
@@ -149,23 +168,48 @@ async def preset(request):
     return web.Response(text=(cfg.get("preset_text") or "") + "\n", content_type="text/plain", charset="utf-8")
 
 
+async def warm_preset(app, starter, action):
+    """Preload the voice preset into the model's prompt cache, unless it is already in this llama-server."""
+    cfg = app["cfg"]
+    if not (cfg.get("preset_text") and cfg.get("warm", True)):
+        return
+    pid = starter.running()[0] if starter is not None else None
+    if starter is not None and action == "already-voice" and pid is not None and starter.warmed_pid == pid:
+        return
+    t0 = asyncio.get_running_loop().time()
+    res = await app["llm"].warm(cfg["preset_text"])
+    res["ms"] = round((asyncio.get_running_loop().time() - t0) * 1000)
+    cfg["warm_result"] = res
+    if starter is not None:
+        starter.warmed_pid = pid if res.get("ok") else None
+    print(f"preset {cfg.get('preset_name')}: warm {res}", flush=True)
+
+
 async def on_start(app):
     app["llm"] = LLM(app["cfg"]["llm"], reasoning_effort=app["cfg"]["reasoning_effort"],
                      max_tokens=app["cfg"]["max_tokens"])
     await app["llm"].start()
     app["fillers"] = load_fillers(rate=24000)
     cfg = app["cfg"]
-    if cfg.get("preset_text") and cfg.get("warm", True):
-        # preload the preset into the model's prompt cache, whichever model --llm points at
-        t0 = asyncio.get_running_loop().time()
-        res = await app["llm"].warm(cfg["preset_text"])
-        res["ms"] = round((asyncio.get_running_loop().time() - t0) * 1000)
-        cfg["warm_result"] = res
-        print(f"preset {cfg.get('preset_name')}: warm {res}", flush=True)
+    starter = None
+    if cfg.get("auto_model"):
+        starter = ModelStarter(cfg["llm"], launcher=cfg.get("launcher", LAUNCHER_DEFAULT),
+                               timeout=cfg.get("model_timeout", 300.0), gateway_db=cfg.get("gateway_db"),
+                               log=lambda line: print(line, flush=True))
+        await starter.start()
+    app["stack"] = starter
+    # at the server's start the preset is preloaded only if the model is already up; otherwise the first call does it
+    if starter is None or await starter.health() == "ready":
+        await warm_preset(app, starter, "already-voice")
+    elif cfg.get("preset_text") and cfg.get("warm", True):
+        cfg["warm_result"] = {"ok": False, "error": "the model is not up; the preset is preloaded when a call starts it"}
+        print(f"preset {cfg.get('preset_name')}: warm {cfg['warm_result']}", flush=True)
 
 
 async def on_stop(app):
     await app["llm"].close()
+    if app.get("stack"):
+        await app["stack"].close()
 
 
 def build_app(cfg):
@@ -209,6 +253,15 @@ def main(argv=None):
                         "same utterance (default: 800 with silero; 0 with rms, where a stop is final)")
     s.add_argument("--ear-barge-ms", type=int, default=None,
                    help="--input ear: speech during a reply interrupts once it has gone on this long (default 1100)")
+    s.add_argument("--no-auto-model", action="store_true",
+                   help="do not start the voice model when a call starts (the model must be started by hand)")
+    s.add_argument("--launcher", default=LAUNCHER_DEFAULT,
+                   help="the qwen-stack launcher used to start the voice model (default ~/.local/bin/qwen-stack)")
+    s.add_argument("--model-timeout", type=float, default=300.0,
+                   help="seconds a call waits for the voice model to start or become ready (default 300)")
+    s.add_argument("--gateway-db", default=None,
+                   help="the qwen-chat gateway's database, read to see whether it is writing a reply "
+                        "(default ~/.local/share/qwen-chat/chat.db)")
     s.add_argument("--fillers", action="store_true", help="play a canned filler if the reply audio is late")
     s.add_argument("--filler-after-ms", type=int, default=1000,
                    help="play a filler if no answer token has come this long after the final transcript")
@@ -252,6 +305,11 @@ def main(argv=None):
         cfg["preset_text"] = load_preset(args.preset)
         cfg["preset_name"] = os.path.basename(args.preset) if args.preset else None
         cfg["warm"] = not args.no_warm
+        from .stack import GATEWAY_DB
+        cfg["auto_model"] = not args.no_auto_model
+        cfg["launcher"] = args.launcher
+        cfg["model_timeout"] = args.model_timeout
+        cfg["gateway_db"] = args.gateway_db or GATEWAY_DB
         cfg["ear"] = {"vad": args.ear_vad}
         for key, value in (("min_silence_ms", args.ear_min_silence_ms), ("hold_ms", args.ear_hold_ms),
                            ("barge_interrupt_ms", args.ear_barge_ms)):
