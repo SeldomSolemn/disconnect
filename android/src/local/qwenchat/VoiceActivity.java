@@ -292,7 +292,8 @@ public final class VoiceActivity extends Activity {
             boolean muted = call.muted();
             paint(muteButton, muted ? R.drawable.ic_mic_off : R.drawable.ic_mic, muted ? "Unmute" : "Mute", muted ? Ui.color(this, R.color.text) : plain);
             Ui.state(muteButton, muted ? "Microphone off" : "Microphone on");
-            Ui.enable(muteButton, call.turns.state() != Turns.CONNECTING);
+            int state = call.turns.state();
+            Ui.enable(muteButton, state != Turns.CONNECTING && state != Turns.WARMING);
             paint(endButton, R.drawable.ic_hang_up, "End", red);
             endButton.setContentDescription("End call");
         } else {
@@ -329,6 +330,12 @@ public final class VoiceActivity extends Activity {
                     kind = CallRing.WAITING;
                     what = "Connecting…";
                     more = "Your voice goes to your own server, and only while this screen is open.";
+                    break;
+                case Turns.WARMING:
+                    turn = false;
+                    kind = CallRing.WAITING;
+                    what = "Warming up…";
+                    more = "Getting the model and microphone ready. Wait for \"Listening\" before you talk.";
                     break;
                 case Turns.YOU:
                     what = "You're talking";

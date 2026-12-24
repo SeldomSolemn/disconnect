@@ -11,6 +11,7 @@ reply model, the ear and the voice are stand-ins.
 
 import asyncio
 import json
+import logging
 import os
 import shutil
 import sqlite3
@@ -422,6 +423,9 @@ class CallTest(Base):
         ws, msg = await self.call(client)
         self.assertEqual(msg.type, WSMsgType.TEXT, msg)
         first = json.loads(msg.data)
+        self.assertEqual(first, {"type": "status", "phase": "warming"}, first)   # the model has to be started
+        msg = await asyncio.wait_for(ws.receive(), 30)
+        first = json.loads(msg.data)
         self.assertEqual(first["type"], "ready", first)
         self.assertEqual(self.calls(), ["--voice"])
         self.assertTrue(cfg["warm_result"]["ok"], cfg["warm_result"])
@@ -443,6 +447,8 @@ class CallTest(Base):
         client, cfg = await self.duplex()
         ws, msg = await self.call(client)
         reply = json.loads(msg.data)
+        self.assertEqual(reply, {"type": "status", "phase": "warming"})   # another mode is running: it may be swapped
+        reply = json.loads((await asyncio.wait_for(ws.receive(), 30)).data)
         self.assertEqual(reply, {"type": "error", "message": stack.BUSY_MESSAGE})
         self.assertEqual(self.calls(), [])
         self.assertIsNone(other.returncode)
@@ -452,6 +458,8 @@ class CallTest(Base):
         await self.start_model(voice=False)
         client, cfg = await self.duplex()
         ws, msg = await self.call(client)
+        self.assertEqual(json.loads(msg.data), {"type": "status", "phase": "warming"}, msg)
+        msg = await asyncio.wait_for(ws.receive(), 30)
         self.assertEqual(json.loads(msg.data)["type"], "ready", msg)
         self.assertEqual(self.calls(), ["--stop", "--voice"])
         self.assertTrue(cfg["warm_result"]["ok"])
@@ -498,9 +506,9 @@ class VoiceAndWakeTest(CallTest):
         t0 = time.monotonic()
         ws = await client.ws_connect("/duplex")
         await ws.send_str(json.dumps({"type": "start"}))
-        # while it wakes, nothing is sent: the phone stays on "Connecting..."
-        with self.assertRaises(asyncio.TimeoutError):
-            await asyncio.wait_for(ws.receive(), 0.7)
+        # while it wakes, the phone is told, so that it says "Warming up..." and not "Connecting..."
+        msg = await asyncio.wait_for(ws.receive(), 0.7)
+        self.assertEqual(json.loads(msg.data), {"type": "status", "phase": "warming"}, msg)
         msg = await asyncio.wait_for(ws.receive(), 30)
         took = time.monotonic() - t0
         self.assertEqual(json.loads(msg.data)["type"], "ready", msg)
@@ -527,7 +535,64 @@ class VoiceAndWakeTest(CallTest):
         Path(os.path.join(self.state, "sleeping")).write_text("1.0")
         results = await asyncio.gather(self.call(client), self.call(client))
         for ws, msg in results:
+            self.assertEqual(json.loads(msg.data), {"type": "status", "phase": "warming"}, msg)
+            msg = await asyncio.wait_for(ws.receive(), 30)
             self.assertEqual(json.loads(msg.data)["type"], "ready", msg)
             await ws.close()
         self.assertEqual(self.wakes(), 1)
         self.assertEqual(self.posts(), posts + 1)
+
+    async def test_a_warm_call_is_ready_at_once_without_warming(self):
+        await self.start_model()
+        client, cfg = await self.duplex()          # warms the preset at its start
+        for _ in range(2):
+            ws, msg = await self.call(client)      # awake and warmed: "ready" is the first message
+            self.assertEqual(json.loads(msg.data)["type"], "ready", msg)
+            await ws.close()
+        self.assertEqual(self.wakes(), 0)
+
+    async def test_a_cold_start_says_warming_before_ready(self):
+        os.environ["FAKE_START_SECONDS"] = "1.5"
+        try:
+            client, cfg = await self.duplex()
+            ws = await client.ws_connect("/duplex")
+            await ws.send_str(json.dumps({"type": "start"}))
+            msg = await asyncio.wait_for(ws.receive(), 1.0)
+            self.assertEqual(json.loads(msg.data), {"type": "status", "phase": "warming"}, msg)
+            msg = await asyncio.wait_for(ws.receive(), 30)
+            self.assertEqual(json.loads(msg.data)["type"], "ready", msg)
+            self.assertEqual(self.calls(), ["--voice"])
+            await ws.close()
+        finally:
+            os.environ.pop("FAKE_START_SECONDS", None)
+
+    async def test_hanging_up_while_the_model_wakes_ends_quietly(self):
+        await self.start_model()
+        client, cfg = await self.duplex()
+        ws, msg = await self.call(client)
+        await ws.close()
+        Path(os.path.join(self.state, "sleeping")).write_text("1.5")
+        self.server_errors = []
+        loop = asyncio.get_running_loop()
+        old_handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda lp, ctx: self.server_errors.append(str(ctx.get("exception") or ctx["message"])))
+        self.addCleanup(loop.set_exception_handler, old_handler)
+        with self.assertLogs(level="ERROR") as logs:
+            logging.getLogger("test").error("no error from the server")   # assertLogs wants at least one record
+            ws = await client.ws_connect("/duplex")
+            await ws.send_str(json.dumps({"type": "start"}))
+            msg = await asyncio.wait_for(ws.receive(), 1.0)
+            self.assertEqual(json.loads(msg.data), {"type": "status", "phase": "warming"}, msg)
+            await ws.close()                       # the phone hangs up while the model is waking
+            for _ in range(100):
+                if self.wakes() == 1:
+                    break
+                await asyncio.sleep(0.05)
+            await asyncio.sleep(0.5)               # "ready" would be sent now
+        self.assertEqual(self.wakes(), 1)
+        self.server_errors += [line for line in logs.output if "no error from the server" not in line]
+        self.assertEqual(self.server_errors, [], self.server_errors)
+        # the server is fine: the next call gets "ready"
+        ws, msg = await self.call(client)
+        self.assertEqual(json.loads(msg.data)["type"], "ready", msg)
+        await ws.close()

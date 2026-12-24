@@ -16,6 +16,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
+import android.os.SystemClock;
 
 import java.util.ArrayDeque;
 import java.util.List;
@@ -29,6 +30,15 @@ final class CallAudio {
     interface Listener {
         /** 20 ms of sound from the microphone; silence while it is muted. On the microphone's thread. */
         void heard(byte[] pcm);
+
+        /**
+         * The microphone is really capturing: {@link #heard} has had a frame with sound in it (any real microphone
+         * has some, even in a quiet room; while Android is still switching the sound to a call, to the loudspeaker
+         * or to a Bluetooth headset, it gives frames of nothing but zeros), or the microphone is muted or held, or
+         * {@link #LIVE_MS} have passed since it started so that it is never waited for longer than that. Once per
+         * call, after that frame. On the microphone's thread.
+         */
+        void live();
 
         /** A sentence that was given to {@link #play} has begun to be heard. */
         void audible(long turn, String text);
@@ -44,6 +54,8 @@ final class CallAudio {
     }
 
     static final int IN_RATE = 16000;
+    /** The longest the microphone is given to show that it captures, from its start. */
+    static final int LIVE_MS = 1500;
     private static final int FRAME_MS = 20, IN_FRAME = IN_RATE / 1000 * FRAME_MS * 2;
 
     private final AudioManager audio;
@@ -188,6 +200,8 @@ final class CallAudio {
         private AcousticEchoCanceler echo;
         private NoiseSuppressor noise;
         private volatile boolean stop;
+        private boolean live; // live() has been told
+        private long started; // when startRecording() returned
 
         @SuppressWarnings("MissingPermission")
         Mic() {
@@ -205,6 +219,11 @@ final class CallAudio {
             if (noise != null) noise.setEnabled(true);
         }
 
+        private boolean hasSound(byte[] frame) {
+            for (byte b : frame) if (b != 0) return true;
+            return false;
+        }
+
         void stop() {
             stop = true;
             try {
@@ -220,6 +239,7 @@ final class CallAudio {
             try {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
                 record.startRecording();
+                started = SystemClock.elapsedRealtime();
                 while (!stop) {
                     byte[] frame = new byte[IN_FRAME];
                     int at = 0;
@@ -235,11 +255,17 @@ final class CallAudio {
                         });
                         return;
                     }
+                    boolean silent = muted || held;
+                    boolean captures = silent || hasSound(frame) || SystemClock.elapsedRealtime() - started >= LIVE_MS;
                     // Muted, the server gets silence and not nothing: its clock is the sound, and only silence tells
                     // it that you have stopped talking.
-                    if (muted || held) frame = new byte[IN_FRAME];
+                    if (silent) frame = new byte[IN_FRAME];
                     listener.heard(frame);
                     heard = bands.add(frame, 0, IN_FRAME);
+                    if (!live && captures) {
+                        live = true;
+                        listener.live();
+                    }
                 }
             } catch (RuntimeException e) {
                 main.post(() -> {

@@ -54,12 +54,23 @@ async def duplex_ws(request):
     await ws.prepare(request)
 
     async def send_json(obj):
-        if not ws.closed:
-            await ws.send_str(json.dumps(obj))
+        await send(ws.send_str, json.dumps(obj))
 
     async def send_audio(pcm):
-        if not ws.closed:
-            await ws.send_bytes(pcm)
+        await send(ws.send_bytes, pcm)
+
+    async def send(write, data):
+        # The phone may hang up while the model is being started or woken, before "ready". Writing then fails
+        # ("Cannot write to closing transport"): the call is over, and that is not an error to report.
+        if ws.closed:
+            return
+        try:
+            await write(data)
+        except ConnectionResetError:    # also aiohttp's ClientConnectionResetError
+            return
+        except RuntimeError:
+            if not ws.closed:
+                raise
 
     opts = dict(cfg["session"])
     start = {"type": "start"}
@@ -109,10 +120,14 @@ async def duplex_ws(request):
         return make_input(input_name, cb, llm_url=cfg["llm"], **stage_kw)
 
     # the voice model: started, waited for, or swapped to from another qwen-stack mode, before the call begins.
-    # Until "ready" the phone stays on "Connecting…"; a refusal is an "error" message, which it shows.
+    # Until "ready" the phone stays on "Connecting…"; when the model has to be started, swapped to, waited for or
+    # woken, or the preset preloaded, it is told {"type": "status", "phase": "warming"} first, and says "Warming up…"
+    # (an older app ignores a message type it does not know). A refusal is an "error" message, which it shows.
     starter = request.app.get("stack")
     if starter is not None:
         try:
+            if await needs_warming(request.app, starter):
+                await send_json({"type": "status", "phase": "warming"})
             action = await starter.ensure()
             await warm_preset(request.app, starter, action, call=True)
         except ModelUnavailable as exc:
@@ -171,6 +186,24 @@ async def preset(request):
         return web.json_response({"name": cfg.get("preset_name"), "path": cfg.get("preset_path"),
                                   "text": cfg.get("preset_text")})
     return web.Response(text=(cfg.get("preset_text") or "") + "\n", content_type="text/plain", charset="utf-8")
+
+
+async def needs_warming(app, starter):
+    """Whether this call will wait for the model: it is not up in voice mode, it is asleep, or the preset is not yet
+    preloaded into this llama-server. Only a look: nothing is started or woken here. A call that comes while another
+    is warming the model counts as warming too."""
+    cfg = app["cfg"]
+    if await starter.health() != "ready":
+        return True
+    pid, mode = starter.running()
+    if pid is not None and mode != "voice":
+        return True
+    asleep = await starter.sleeping()
+    if asleep:
+        return True
+    if not (cfg.get("preset_text") and cfg.get("warm", True)):
+        return False
+    return not (pid is not None and starter.warmed_pid == pid)
 
 
 async def warm_preset(app, starter, action, call=False):

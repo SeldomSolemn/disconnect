@@ -67,6 +67,21 @@ public final class TurnsTest {
         t.ready();
         check(t.state() == Turns.LISTENING, "ready");
 
+        // warming up: between connecting and listening, and never back once listening
+        t = new Turns(sound);
+        t.warming();
+        check(t.state() == Turns.WARMING, "warming");
+        t.warming();
+        check(t.state() == Turns.WARMING, "warming again");
+        t.ready();
+        check(t.state() == Turns.LISTENING, "listening once the microphone is live");
+        t.warming();
+        check(t.state() == Turns.LISTENING, "warming after ready changes nothing");
+        t = new Turns(sound);
+        t.ready();
+        t.warming();
+        check(t.state() == Turns.LISTENING, "ready straight from connecting, then warming: still listening");
+
         // a plain turn, heard by the ear
         t.speechStarted(false, 1000);
         check(t.state() == Turns.YOU, "you talk");

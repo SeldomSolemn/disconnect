@@ -14,6 +14,7 @@ import java.net.URI;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * One call with the model on the desktop: a WebSocket to the voice server, the microphone going up all the time,
@@ -39,6 +40,8 @@ final class VoiceCall {
      *  40 s from cold) or waking it from sleep (about a minute), and says "ready" only once it is awake. */
     private static final int CONNECT_MS = 12_000, READY_MS = 120_000;
     private static final int UNSENT_MOST = 100; // 2 s of sound: more than that is too old to be worth sending
+    /** Longest the call says "Warming up…" for the microphone after the server is ready, if it never says it captures. */
+    private static final int MIC_MS = CallAudio.LIVE_MS + 1000;
 
     private final Api api;
     private final Prefs prefs;
@@ -51,8 +54,23 @@ final class VoiceCall {
     private volatile WebSocket socket;
     private volatile boolean over;
     private volatile Thread sender; // waits for the microphone's sound; woken when the call ends
-    private final ArrayBlockingQueue<byte[]> unsent = new ArrayBlockingQueue<>(UNSENT_MOST);
+    private final ArrayBlockingQueue<Heard> unsent = new ArrayBlockingQueue<>(UNSENT_MOST);
+    /** 20 ms from the microphone, numbered in the order it was captured. */
+    private static final class Heard {
+        final byte[] pcm;
+        final int n;
+
+        Heard(byte[] pcm, int n) {
+            this.pcm = pcm;
+            this.n = n;
+        }
+    }
     private boolean muted, held;
+    /** The microphone captures ({@link CallAudio.Listener#live}), and that frame has been sent to the server. */
+    private volatile boolean micLive, sentLive;
+    /** Frames captured so far (the microphone's thread), and the number of the one that showed it captures. */
+    private final AtomicInteger captured = new AtomicInteger();
+    private volatile int liveAt = Integer.MAX_VALUE;
     private String problem, advice;
     private int remedy;
     /** Name of the preset file the server uses, "" for none; null until the server has said it. */
@@ -70,7 +88,15 @@ final class VoiceCall {
         audio = new CallAudio(app, new CallAudio.Listener() {
             @Override
             public void heard(byte[] pcm) {
-                while (!unsent.offer(pcm)) unsent.poll();
+                Heard h = new Heard(pcm, captured.incrementAndGet());
+                while (!unsent.offer(h)) unsent.poll();
+            }
+
+            @Override
+            public void live() {
+                liveAt = captured.get(); // the frame just given to heard()
+                micLive = true;
+                listening();
             }
 
             @Override
@@ -118,7 +144,7 @@ final class VoiceCall {
     void start() {
         new Thread(this::connect, "call-connection").start();
         main.postDelayed(() -> {
-            if (turns.state() == Turns.CONNECTING) fail("Couldn't start the call", "The voice server didn't answer in time. Check that it's running.", AGAIN);
+            if (before()) fail("Couldn't start the call", "The voice server didn't answer in time. Check that it's running.", AGAIN);
         }, CONNECT_MS + READY_MS);
         main.postDelayed(ticker, 500);
     }
@@ -277,8 +303,13 @@ final class VoiceCall {
         WebSocket ws = socket;
         try {
             while (!over) {
-                byte[] pcm = unsent.take();
-                if (!over) ws.send(pcm);
+                Heard h = unsent.take();
+                if (over) break;
+                ws.send(h.pcm);
+                if (!sentLive && micLive && h.n >= liveAt) { // that frame, or a later one if it was dropped as too old
+                    sentLive = true;
+                    listening();
+                }
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -289,7 +320,7 @@ final class VoiceCall {
 
     private void lost(IOException e) {
         if (over) return;
-        boolean started = turns.state() != Turns.CONNECTING;
+        boolean started = !before();
         String failed = started ? "Call ended" : "Couldn't start the call";
         if (e instanceof WebSocket.Refused) {
             int status = ((WebSocket.Refused) e).status;
@@ -315,6 +346,10 @@ final class VoiceCall {
         switch (e.optString("type")) {
             case "ready":
                 ready(e);
+                break;
+            case "status":
+                // the server is starting, swapping to or waking the voice model: it is not ready to hear you yet
+                if ("warming".equals(e.optString("phase"))) turns.warming();
                 break;
             case "speech_started":
                 turns.speechStarted(e.optBoolean("during_reply"), now);
@@ -359,7 +394,7 @@ final class VoiceCall {
             case "error":
                 String said = e.optString("message");
                 // before the call has begun the server says why it cannot, and hangs up
-                if (turns.state() == Turns.CONNECTING) fail("Couldn't start the call", "The voice server said: " + said, AGAIN);
+                if (before()) fail("Couldn't start the call", "The voice server said: " + said, AGAIN);
                 else turns.failed("The model couldn't answer. Try saying that again. (" + said + ")");
                 break;
             default:
@@ -381,10 +416,39 @@ final class VoiceCall {
         String name = Api.str(e, "preset");
         preset = name == null ? "" : name;
         writes = !"ear".equals(e.optString("input"));
-        turns.ready();
+        // The server is ready, but the microphone is not yet: Android is still switching the sound to the call, and
+        // what is said now is not captured. So "Warming up…" until the microphone captures and a frame of it has
+        // been sent (listening()).
+        turns.warming();
         Thread sending = new Thread(this::send, "call-sending");
         sender = sending;
         sending.start();
+        main.postDelayed(() -> {
+            if (!over && before()) {
+                liveAt = 0;
+                micLive = sentLive = true; // the microphone never said it captures: it is not waited for any longer
+                listening();
+            }
+        }, MIC_MS);
+    }
+
+    /** Before "Listening": connecting, or warming up. On the main thread. */
+    private boolean before() {
+        int state = turns.state();
+        return state == Turns.CONNECTING || state == Turns.WARMING;
+    }
+
+    /**
+     * The microphone captures, and the sending thread has sent the frame that showed it (or all that came before it).
+     * From the microphone's thread, the sending thread, or the main thread.
+     */
+    private void listening() {
+        if (!micLive && !sentLive) return;
+        main.post(() -> {
+            if (over || !before() || !(micLive && sentLive)) return;
+            turns.ready();
+            changed();
+        });
     }
 
     private void sound(byte[] pcm) {

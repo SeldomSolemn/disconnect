@@ -15,7 +15,7 @@ import java.util.List;
  * The transcript has the reply as far as it was heard, sentence by sentence, not as far as it was written.
  */
 final class Turns {
-    static final int CONNECTING = 0, LISTENING = 1, YOU = 2, THINKING = 3, SPEAKING = 4;
+    static final int CONNECTING = 0, LISTENING = 1, YOU = 2, THINKING = 3, SPEAKING = 4, WARMING = 5;
     /** You stopped talking and the server has not said what it was: after this long the reply goes on by itself. */
     static final long UNDECIDED_MS = 3000;
 
@@ -54,7 +54,7 @@ final class Turns {
     /** Goes up with every change of the lines. */
     int version;
 
-    private boolean ready, talking, playing, making;
+    private boolean ready, warming, talking, playing, making;
     private boolean voiced;  // the reply that is being made has begun to be heard
     private boolean over;    // what you are saying began during a reply, and the server has not decided what it is
     private long since, stopped, thinkingSince;
@@ -72,7 +72,7 @@ final class Turns {
     }
 
     int state() {
-        if (!ready) return CONNECTING;
+        if (!ready) return warming ? WARMING : CONNECTING;
         if (talking || over) return YOU;
         if (speaking()) return SPEAKING;
         return making ? THINKING : LISTENING;
@@ -93,6 +93,13 @@ final class Turns {
         return state() == THINKING ? now - thinkingSince : 0;
     }
 
+    /** The server is up, or will be soon, but the call cannot hear you yet: the model is being started or woken, or
+     *  the phone's microphone is still coming up. Nothing once the call is ready. */
+    void warming() {
+        if (!ready) warming = true;
+    }
+
+    /** The microphone is capturing and what it hears reaches the server: only now is it "Listening". */
     void ready() {
         ready = true;
     }
