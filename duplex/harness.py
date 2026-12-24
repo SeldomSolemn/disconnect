@@ -169,6 +169,12 @@ async def one_turn(url, clip, fillers):
             res["clip_end_to_eos_ms"] = round((t_clip_end - t_eos) * 1000)
             res["partials"] = [e.get("text") for e in c.events if e["type"] == "transcript" and not e.get("final")]
             res["speculate_events"] = [{k: v for k, v in e.items() if k != "_at"} for e in c.events if e["type"] == "speculate"]
+            # when partials, the stop event, speculation and the final arrived, ms after the acoustic end of speech
+            res["timeline"] = [[round((e["_at"] - t_eos) * 1000), e["type"],
+                               (e.get("state", "") + " " + e.get("text", "")).strip() if e["type"] != "speech_stopped" else ""]
+                              for e in c.events
+                              if e["type"] in ("speech_stopped", "speculate") or
+                              (e["type"] == "transcript")]
             res["filler_played"] = filler is not None
             if done and isinstance(done.get("timing"), dict):
                 t = done["timing"]

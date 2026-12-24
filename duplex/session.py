@@ -165,6 +165,18 @@ def words(text):
     return normalize(text).split()
 
 
+def spec_compatible(spec_text, final):
+    """True if the final transcript has the same words as spec_text, or the same words except that the
+    final completes the last word of spec_text (a trailing fragment of at least 3 letters)."""
+    a = words(spec_text)
+    b = words(final)
+    if len(a) < 2 or len(a) != len(b):
+        return False
+    if a == b:
+        return True
+    return a[:-1] == b[:-1] and len(a[-1]) >= 3 and b[-1].startswith(a[-1])
+
+
 class Session:
     def __init__(self, send_json, send_audio, input_factory, tts, llm, fillers=None, opts=None):
         self.send_json = send_json
@@ -178,7 +190,8 @@ class Session:
         self.system = None
         self.spec_on = bool(self.opts.get("speculate", True))
         self.spec_stable_s = float(self.opts.get("spec_stable_ms", 300)) / 1000.0
-        self.spec = None            # Generation started on a partial transcript, not yet claimed by a turn
+        self.spec = None            # Generation started on the transcript at the stop event, not yet claimed
+        self.retired = []           # speculative requests cancelled but maybe still holding the server slot
         self.spec_timer = None
         self.utt_specs = 0
         self.spec_stats = {"started": 0, "kept": 0, "restarted": 0, "dropped": 0}
@@ -289,6 +302,8 @@ class Session:
                 self.candidate["stopped_at"] = t
             await self.send_json({"type": "speech_stopped"})
             self.marks = {"speech_stopped_at": t, "audio_ms": ev.get("audio_ms"), "fed_ms": self.input.fed_ms}
+            # the user has stopped talking: start the model on the transcript so far, before the final arrives
+            await self.spec_on_stop()
         elif kind == "final":
             await self.on_final(ev)
 
@@ -356,7 +371,13 @@ class Session:
         await self.cancel_reply("barge_in")
         await self.send_json({"type": "interrupted", "by": how, "text": text})
 
-    # ---- speculation: start the model on a stable partial transcript while the user is still talking ------
+    # ---- speculation: start the model on the transcript so far once the user stops talking -----------------
+    #
+    # Streaming partials arrive in chunks that end mid-word and can sit unchanged for a few hundred ms while
+    # the user is still talking, so a stable partial is not a reliable end of turn. The VAD stop event is:
+    # it comes about 250 ms after the acoustic end, 120-160 ms before the final transcript. Speculation
+    # starts there, on the latest partial, and never while the user is still speaking, so it does not
+    # start and cancel requests mid-sentence.
 
     def cancel_spec_timer(self):
         if self.spec_timer and not self.spec_timer.done():
@@ -367,51 +388,60 @@ class Session:
         spec = self.spec
         self.spec = None
         if spec is not None:
-            await spec.cancel()
+            await self.release(spec)
             self.spec_stats["dropped"] += 1
             await self.send_json({"type": "speculate", "state": "dropped", "why": why, "text": spec.text})
 
+    async def release(self, gen):
+        """Cancel a request that will not be used, without waiting for it here: the event loop keeps
+        handling input, and the next real request waits for the cancelled one in settle_retired()."""
+        if gen.task is not None and not gen.task.done():
+            gen.task.cancel()
+        self.retired.append(gen)
+
     async def consider_spec(self, partial):
-        """Called on every partial. A partial is stable when it has not changed for spec_stable_ms."""
+        """Called on every partial. Before the stop event nothing is started. After it, a partial that
+        extends a running speculation without changing its words leaves it alone; one that changes the
+        words (a revision) means the speculation is stale, so it is cancelled now, before the final."""
         if not self.spec_on or self.closed:
+            return
+        c = self.candidate
+        if c is None or c.get("stopped_at") is None:
+            return
+        if c.get("spec_waiting") and len(words(partial)) >= 2 and not c["during_reply"] and not self.busy():
+            c["spec_waiting"] = False
+            await self.start_spec(partial.strip())
+            return
+        if self.spec is not None and not spec_compatible(self.spec.text, partial) and words(partial)[:len(words(self.spec.text))] != words(self.spec.text):
+            await self.drop_spec("partial_revised")
+
+    async def spec_on_stop(self):
+        if not self.spec_on or self.closed or self.spec is not None:
             return
         c = self.candidate
         if c is None or c["during_reply"] or self.busy():
             return
-        if self.spec is not None and words(partial) != words(self.spec.text):
-            # the partial moved on: what was started no longer matches, so stop it before it takes the slot
-            await self.drop_spec("partial_changed")
-        self.cancel_spec_timer()
-        if len(words(partial)) < 2 or self.utt_specs >= 3:
+        text = c["text"].strip()
+        if len(words(text)) < 2:
+            c["spec_waiting"] = True     # no usable partial yet: start on the first one after the stop
             return
-        self.spec_timer = asyncio.create_task(self._spec_after(partial))
+        await self.start_spec(text)
 
-    async def _spec_after(self, partial):
-        try:
-            await asyncio.sleep(self.spec_stable_s)
-        except asyncio.CancelledError:
-            return
-        c = self.candidate
-        if c is None or c["during_reply"] or self.busy() or self.spec is not None:
-            return
-        if words(c["text"]) != words(partial):
+    async def start_spec(self, text):
+        if self.utt_specs >= 2:
             return
         self.utt_specs += 1
         self.spec_stats["started"] += 1
-        msgs = self.messages() + [{"role": "user", "content": partial.strip()}]
-        self.spec = Generation(self.llm, msgs, partial.strip()).start()
-        await self.send_json({"type": "speculate", "state": "started", "text": partial.strip()})
+        msgs = self.messages() + [{"role": "user", "content": text}]
+        self.spec = Generation(self.llm, msgs, text).start()
+        await self.send_json({"type": "speculate", "state": "started", "text": text, "trigger": "after_speech_stopped"})
 
     def spec_matches(self, final):
-        """Keep the speculative work only if the final transcript says the same words as the partial.
-
-        If the final adds words, the partial was cut off mid-sentence, and an answer or reasoning made for the
-        shorter text can be wrong, so that case restarts on the final text (the prompt cache still helps).
-        """
+        """Keep the speculative work if the final says the same words as the speculation (after
+        normalization), or only completes its trailing fragment, as in "lighthouse" -> "lighthousekeeper"."""
         if self.spec is None:
             return False
-        a = words(self.spec.text)
-        return len(a) >= 2 and a == words(final)
+        return spec_compatible(self.spec.text, final)
 
     # ---- replies ---------------------------------------------------------------------------------------
 
@@ -461,6 +491,17 @@ class Session:
             msgs.append({"role": "system", "content": self.system})
         return msgs + self.history[-20:]
 
+    async def settle_retired(self):
+        """With one server slot, a new request sent while a cancelled one is still being torn down would
+        wait behind it. Give cancelled requests a short moment to finish releasing the slot."""
+        pending = [g for g in self.retired if g.task is not None and not g.task.done()]
+        self.retired = []
+        for g in pending:
+            try:
+                await asyncio.wait_for(asyncio.shield(g.task), 0.5)
+            except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+                pass
+
     async def reply(self, turn, marks, gen=None):
         self.reply_active = True
         self.sent_audio_s = 0.0
@@ -471,6 +512,7 @@ class Session:
         timing = dict(marks.get("spec") or {})
         final_at = marks.get("final_at", t0)
         if gen is None:
+            await self.settle_retired()
             gen = Generation(self.llm, self.messages(), self.history[-1]["content"] if self.history else "").start()
         self.gen = gen
         if gen.started_at is not None:
