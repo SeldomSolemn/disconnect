@@ -113,13 +113,16 @@ class Client:
         return None
 
 
-async def one_turn(url, clip, fillers):
+async def one_turn(url, clip, fillers, input_name=None):
     pcm = read_wav(clip)
     speech_end_sample = trim_end(pcm)
     async with aiohttp.ClientSession() as http:
         async with http.ws_connect(url, max_msg_size=4 * 1024 * 1024) as ws:
             c = Client(ws)
-            await ws.send_str(json.dumps({"type": "start", "fillers": fillers}))
+            start_msg = {"type": "start", "fillers": fillers}
+            if input_name:
+                start_msg["input"] = input_name
+            await ws.send_str(json.dumps(start_msg))
             await c.wait_for(lambda e: e["type"] == "ready", 10)
             # time of the acoustic end of speech on the wall clock, from when the clip started going out
             step = 16000 * 2 * FRAME_MS // 1000
@@ -199,7 +202,7 @@ async def latency(args):
     results = []
     for i in range(args.repeat):
         for clip in args.clips:
-            r = await one_turn(args.url, clip, args.fillers)
+            r = await one_turn(args.url, clip, args.fillers, getattr(args, "input", None))
             results.append(r)
             print(json.dumps(r), flush=True)
     print()
@@ -231,7 +234,10 @@ async def barge(args):
         async with aiohttp.ClientSession() as http:
             async with http.ws_connect(args.url, max_msg_size=4 * 1024 * 1024) as ws:
                 c = Client(ws)
-                await ws.send_str(json.dumps({"type": "start"}))
+                bstart = {"type": "start"}
+                if getattr(args, "input", None):
+                    bstart["input"] = args.input
+                await ws.send_str(json.dumps(bstart))
                 await c.wait_for(lambda e: e["type"] == "ready", 10)
                 await c.stream(q, tail_s=0)
                 # silence until the reply's first speech audio, then 300 ms more of playback

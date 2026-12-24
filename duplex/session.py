@@ -187,6 +187,7 @@ class Session:
         self.opts = opts or {}
         self.fillers_on = bool(self.opts.get("fillers", False))
         self.history = []
+        self.active_streams = []
         self.system = None
         self.spec_on = bool(self.opts.get("speculate", True))
         self.spec_stable_s = float(self.opts.get("spec_stable_ms", 300)) / 1000.0
@@ -225,6 +226,7 @@ class Session:
         self.closed = True
         await self.cancel_reply("closed")
         await self.drop_spec("closed")
+        await self._clear_streams()
         if self.event_worker:
             self.event_worker.cancel()
         await self.input.close()
@@ -249,6 +251,7 @@ class Session:
         elif kind == "reset":
             await self.cancel_reply("reset")
             await self.drop_spec("reset")
+            await self._clear_streams()
             self.history.clear()
             await self.send_json({"type": "reset"})
 
@@ -303,7 +306,13 @@ class Session:
             await self.send_json({"type": "speech_stopped"})
             self.marks = {"speech_stopped_at": t, "audio_ms": ev.get("audio_ms"), "fed_ms": self.input.fed_ms}
             # the user has stopped talking: start the model on the transcript so far, before the final arrives
-            await self.spec_on_stop()
+            if self.input.name != "ear":
+                await self.spec_on_stop()
+        elif kind == "speech_long":
+            c = self.candidate
+            if c and c["during_reply"] and not c["decided"]:
+                c["decided"] = True
+                await self.barge_in("(speech)", "duration")
         elif kind == "final":
             await self.on_final(ev)
 
@@ -319,15 +328,45 @@ class Session:
             allowed.update(b.split())
         return len(words) <= 4 and all(w in allowed for w in words)
 
+    async def _delete_stream(self, stream_id):
+        fn = getattr(self.input, "delete_stream", None)
+        if fn and stream_id:
+            await fn(stream_id)
+
+    async def _clear_streams(self):
+        streams = list(self.active_streams)
+        self.active_streams.clear()
+        for sid in streams:
+            await self._delete_stream(sid)
+
     async def on_final(self, ev):
         text = ev["text"]
+        stream_id = ev.get("audio_stream")
         c = self.candidate
         self.candidate = None
         self.cancel_spec_timer()
         marks = dict(self.marks)
         marks["final_at"] = self.loop.time()
         timing = self._input_timing(marks, ev)
-        await self.send_json({"type": "transcript", "text": text, "final": True, **timing})
+        extra = {}
+        if stream_id:
+            extra["audio_stream"] = stream_id
+        if "ear_end_ms" in ev:
+            extra["ear_end_ms"] = ev["ear_end_ms"]
+        await self.send_json({"type": "transcript", "text": text, "final": True, **timing, **extra})
+
+        if stream_id:
+            if c and c["during_reply"]:
+                if c["decided"]:
+                    await self.user_turn("", marks=marks, audio_stream=stream_id)
+                    return
+                await self.send_json({"type": "backchannel", "text": "", "speech_ms": ev.get("speech_ms", 0)})
+                await self._delete_stream(stream_id)
+                return
+            if self.reply_active:
+                await self.cancel_reply("new_turn")
+            await self.user_turn("", marks=marks, audio_stream=stream_id)
+            return
 
         if c and c["during_reply"]:
             if c["decided"]:
@@ -463,7 +502,7 @@ class Session:
                 await self.send_json({"type": "audio_clear", "why": why})
         self.reply_task = None
 
-    async def user_turn(self, text, source="voice", marks=None):
+    async def user_turn(self, text, source="voice", marks=None, audio_stream=None):
         if self.reply_task and not self.reply_task.done():
             await self.cancel_reply("new_turn")
         gen = None
@@ -482,7 +521,14 @@ class Session:
         marks = dict(marks or {})
         marks["spec"] = spec_info
         self.turn += 1
-        self.history.append({"role": "user", "content": text})
+        if audio_stream:
+            content = [{"type": "audio_stream", "audio_stream": {"id": audio_stream}}]
+            self.active_streams.append(audio_stream)
+            while len(self.active_streams) > 10:
+                await self._delete_stream(self.active_streams.pop(0))
+        else:
+            content = text
+        self.history.append({"role": "user", "content": content})
         self.reply_task = asyncio.create_task(self.reply(self.turn, marks, gen))
 
     def messages(self):

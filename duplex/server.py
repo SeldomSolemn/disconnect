@@ -85,7 +85,7 @@ async def duplex_ws(request):
         return ws
 
     def input_factory(cb):
-        return make_input(input_name, cb)
+        return make_input(input_name, cb, llm_url=cfg["llm"])
 
     session = Session(send_json, send_audio, input_factory, tts, request.app["llm"],
                       fillers=request.app["fillers"], opts=opts)
@@ -189,11 +189,13 @@ def main(argv=None):
     h.add_argument("--repeat", type=int, default=3)
     h.add_argument("--fillers", action="store_true")
     h.add_argument("--json", default=None, help="write the raw results here")
+    h.add_argument("--input", default=None, choices=sorted(INPUTS))
     b = sub.add_parser("barge", help="run the barge-in and backchannel checks against a running server")
     b.add_argument("--url", default="ws://127.0.0.1:8652/duplex")
     b.add_argument("--question", required=True)
     b.add_argument("--backchannel", nargs="+", default=[])
     b.add_argument("--interrupt", nargs="+", default=[])
+    b.add_argument("--input", default=None, choices=sorted(INPUTS))
     args = p.parse_args(argv)
 
     if args.cmd == "serve":
