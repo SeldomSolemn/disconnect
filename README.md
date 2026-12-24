@@ -420,7 +420,9 @@ The Android app can be talked to, and reads the answer aloud. Both happen on the
 model here as much as in a chat with the phone's own model: the phone turns speech into text (whisper.cpp),
 the text is sent the way a typed message is, and the phone speaks the final answer (the Phonon voice, run by
 the llama.cpp the app already has). No sound reaches this machine, and nothing here listens or speaks: no
-process, no thread, no memory, on the processor or the graphics card. What the gateway does for it:
+process, no thread, no memory, on the processor or the graphics card. (The app's *voice mode* is something else:
+a call with the desktop model, in which the sound does come here, to the duplex server in `duplex/`. The gateway has
+no part in it; `android/README.md` says how it works and what the proxy has to check.) What the gateway does for it:
 
 - **The final answer.** The `final` event above: the app reads nothing aloud before it, so neither the model's
   thinking nor a line it wrote before a tool call nor a tool's result is ever spoken.

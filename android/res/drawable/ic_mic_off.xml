@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The microphone is muted. White lines on nothing, on the 48-unit grid of the Arcticons icon pack. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="48" android:viewportHeight="48">
+    <path android:pathData="M18.5,10.7a6,6 0,0 1,11.5 2.3v10M29,27a6,6 0,0 1,-11 -3.3v-6M13,23a11,11 0,0 0,17.8 8.6M34.6,26.5a11,11 0,0 0,0.4 -3.5M24,34v7M18,41h12M9,8l30,31" android:strokeColor="#FFFFFFFF" android:strokeWidth="3" android:strokeLineCap="round" android:strokeLineJoin="round" android:fillColor="#00000000" />
+</vector>

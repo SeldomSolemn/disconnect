@@ -83,7 +83,8 @@ final class Api {
         return context.getSocketFactory();
     }
 
-    private SSLSocketFactory factory() {
+    /** With the client certificate, or null when there is none. */
+    SSLSocketFactory factory() {
         if (!factoryLoaded) {
             synchronized (this) {
                 if (!factoryLoaded) {

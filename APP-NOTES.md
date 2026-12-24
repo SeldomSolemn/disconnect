@@ -102,6 +102,10 @@ Audio is sent faster than real time, one chunk per sentence. The client queues i
 
 ## Left for the app
 
+Built in 0.17.0 as the app's voice mode (`android/README.md`, "Voice mode"). It sends no `system`, so the server's
+preset is used. Still to do: the route to 8652 behind the proxy, with the gateway's sign-in checked there. The list
+as it was:
+
 - Capture microphone audio as 16 kHz mono 16-bit PCM and stream it continuously over the WebSocket while
   voice mode is open, including while the reply plays (echo cancellation is needed so the reply is not
   heard as the caller speaking).

@@ -352,7 +352,7 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
     private TextView title, stateLine, emptySub, emptyStart, contextText;
     private LinearLayout main, effortView, toolsView, contextView;
     private Ring contextRing;
-    private ImageView freshButton, moreButton;
+    private ImageView callButton, freshButton, moreButton;
     private String chatFilter = "", beforeEdit = "", noticeShown;
     private EditText input;
     private ImageView sendButton, attachButton, jump;
@@ -835,6 +835,12 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
         centre.addView(under, Ui.lp(Ui.WRAP, Ui.WRAP));
         centre.setOnClickListener(v -> Sheets.model(this));
         bar.addView(centre, Ui.lp(0, Ui.WRAP, 1));
+        callButton = Ui.iconButton(this, R.drawable.ic_voice_call, "Start voice mode");
+        callButton.setOnClickListener(v -> {
+            app.voice.quiet(); // the microphone and the sound are the call's now
+            startActivity(new Intent(this, VoiceActivity.class));
+        });
+        bar.addView(callButton);
         freshButton = Ui.iconButton(this, R.drawable.ic_new, "New chat");
         freshButton.setOnClickListener(v -> newChat());
         bar.addView(freshButton);
@@ -2961,6 +2967,7 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
         tellPhone();
         paintDots();
         stateLine.setText(stateText(true));
+        callButton.setVisibility(needSignIn ? View.GONE : View.VISIBLE); // voice mode is a call to the server
         ((View) title.getParent()).setContentDescription(title.getText() + ". Model: " + stateText(false) + ". Change the model");
         String state = state(), why = "";
         // said only when something stands in the way; what runs is in the top bar

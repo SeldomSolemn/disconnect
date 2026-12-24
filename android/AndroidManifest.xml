@@ -43,12 +43,16 @@
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
     </queries>
-    <!-- for talking to the model: the microphone is open only while its button in the message box is held, or
-         from a tap until you stop talking (and after an answer was read aloud, if "hands-free" is on), and
-         only while the app is on the screen. What it hears is turned into text on the phone itself
-         (whisper.cpp in the app's own library) and is not stored; no sound goes anywhere. -->
+    <!-- for talking to the model, in two ways. The button in the message box: the microphone is open only while it
+         is held, or from a tap until you stop talking (and after an answer was read aloud, if "hands-free" is
+         on). What it hears is turned into text on the phone itself (whisper.cpp in the app's own library) and
+         is not stored; no sound goes anywhere. Voice mode, the call button at the top of a chat: the
+         microphone is open from "Connecting" to "End", and its sound goes to your chat server, to nowhere else.
+         Both only while the app is on the screen. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <!-- for voice mode: the loudspeaker instead of the earpiece, and Android's echo canceller for calls -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <!-- keeps the processor awake while a model file is downloaded or the model on the phone writes a reply,
@@ -152,6 +156,12 @@
             android:name=".PhoneService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- voice mode: a call with the model on the desktop. Turning the phone makes the screen again and keeps the call -->
+        <activity
+            android:name=".VoiceActivity"
+            android:exported="false"
+            android:launchMode="singleTop" />
 
         <activity
             android:name=".SetupActivity"

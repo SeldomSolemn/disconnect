@@ -18,7 +18,8 @@ is locked, thinking levels, and start / switch / stop of the model. No browser i
   settings if you want those, and the app holds on to it only for the moment of such a call. The app has no
   permission to read your text messages. The microphone, which Android also asks about, for talking to the model:
   it is open only while its button is held or, after a tap, until you stop talking, and what it hears becomes
-  text on the phone itself. No analytics, no crash reporting, no push service, nothing in backups.
+  text on the phone itself. Voice mode is the exception: while its screen is open the microphone is on, and the
+  sound goes to your own server. No analytics, no crash reporting, no push service, nothing in backups.
   The app connects to your server. The one other place it connects to on its own is open-meteo.com, a free
   weather service without accounts, when the model on the phone looks up the weather and you allow it: the
   place asked about is sent, or the phone's position rounded to about a kilometre, and nothing else.
@@ -28,7 +29,8 @@ is locked, thinking levels, and start / switch / stop of the model. No browser i
 - It can be talked to, and reads the answer aloud, with the desktop model and with the one on the phone:
   whisper.cpp hears and the Phonon voice speaks, both on the phone's processor, in the same library as the
   on-device model. Their three files (about 150 MB) are downloaded when you ask for it, never with the APK.
-  No sound leaves the phone.
+  No sound leaves the phone. Voice mode, a screen of its own, works the other way: there the desktop hears and
+  speaks, and the phone sends it what the microphone picks up.
 - The server address is typed in on first start; nothing about any server is built into the APK.
 - HTTPS only. Plain http is accepted for `127.0.0.1` / `localhost` alone, which is how the app is
   tried over a USB cable.
@@ -249,6 +251,7 @@ To try it at the desk without any proxy:
 
     adb reverse tcp:8642 tcp:8642      # the phone's port 8642 now reaches the gateway
     # server address in the app: http://127.0.0.1:8642
+    adb reverse tcp:8652 tcp:8652      # for voice mode: the duplex server (python3 -m duplex serve --input ear)
 
 ## Using it
 
@@ -275,6 +278,19 @@ To try it at the desk without any proxy:
   are never on at the same time, so the phone does not hear itself. All of it stops when the app leaves the
   screen. The first use opens the voice sheet (also `/voice`, or Settings), which downloads the three files,
   chooses the voice, and shows how long hearing and speaking took the last time.
+- **Voice mode.** The telephone at the top of a chat. It calls the desktop model: you talk, it answers aloud, and
+  you can talk over it. The microphone stays on for the whole call and its sound goes to the duplex server
+  (`duplex/` in this repository), which hears, thinks and speaks. The ring shows who has the turn: your voice draws
+  its lines inwards, the model's pushes them outwards in the theme's colours, and a light runs around it while the
+  model thinks. Talk during a reply and it falls silent at once; after about a second of talk the server gives you
+  the turn, and after a shorter "yeah" the reply goes on where it stopped. What is written below the ring is what
+  has been heard, not what the model has written ahead. With the ear as input the model hears the sound itself, so
+  your own words are not written down, only how long you talked. The name of the server's preset
+  (`presets/voice.md`) is at the top; the app sends no prompt of its own. A call starts without the open chat, is
+  not saved, and ends with End, with Back, or when the app leaves the screen. Turning the phone does not end it.
+  Behind a server address with https the app calls `wss://<server>/duplex` with the sign-in cookie it has. **The
+  duplex server does not look at that cookie**: the proxy has to check it (ask the gateway's `GET /api/me`) before
+  it lets anyone through to port 8652.
 - **Saved prompts.** Text kept on the server under a name (Settings, or `/prompts`). `/name` puts it
   in the message box; sending `/name more text` sends the prompt followed by your text.
 - **Files.** The paperclip, or "Share" from another app, attaches text files (UTF-8, up to 1 MB each,
@@ -520,6 +536,13 @@ That build is debuggable and is not meant for the phone.
       Speakable.java      an answer as words to say: sentence by sentence, without markup and code, numbers written out
       VoiceFiles.java     the voice's three files: which ones, download, check
       VoiceSheet.java     the voice sheet: files, hands-free, which voice, the last timings
+      VoiceActivity.java  voice mode, the call with the desktop model: its screen
+      VoiceCall.java      one call: the connection, what is sent, what the server's events mean
+      Turns.java          whose turn it is, when a reply pauses, goes on or is dropped, and what has been said
+      CallAudio.java      the sound of a call: microphone and loudspeaker at the same time, echo, headsets
+      CallRing.java  Spectrum.java
+                          the ring that shows the sound, and the bands of a voice it is drawn from
+      WebSocket.java      a small WebSocket client (RFC 6455): Android has none of its own
       SlashMenu.java      the list of commands inside the message box
       Theme.java          the themes, light and dark, pure black
       Ui.java             buttons, chips, icons and text, all in one look
@@ -531,6 +554,6 @@ That build is debuggable and is not meant for the phone.
                           voice.cpp, voice_jni.cpp: whisper.cpp and the Phonon voice
     tests/                small programs that try the parts without Android in them on this computer:
                           javac -d /tmp/t src/local/qwenchat/Speakable.java tests/SpeakableTest.java && java -cp /tmp/t local.qwenchat.SpeakableTest
-                          (likewise SpeechGate, ChatDates, WeatherPlace, When, Names, Meant)
+                          (likewise SpeechGate, Turns, ChatDates, WeatherPlace, When, Names, Meant)
                           tool-requests.txt, tools-json.sh: see "Tools for the phone's model" under Build
     res/                  colours (light and dark), icons, network and backup rules
