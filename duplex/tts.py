@@ -16,7 +16,7 @@ import tempfile
 import wave
 
 HOME = os.path.expanduser("~")
-PINNED_TTS = f"{HOME}/src/duplex-work/llama-pin/build-cpu/bin/llama-tts"
+PINNED_TTS = f"{HOME}/.local/opt/llama-tts/bin/llama-tts"
 PHONON_MODEL = "/mnt/ssd/llm/speech-models/phonon-check/phonon-31m-en-Q8_0.gguf"
 # the voices file the phone uses, with default, Alfie, Easton, Harper, Tilly and Zoey (read only)
 PHONON_VOICES = "/mnt/ssd/llm/phone/voice/mmproj-phonon-31m-en-voices-F32.gguf"
