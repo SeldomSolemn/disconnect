@@ -384,9 +384,12 @@ class Session:
         for i in range(len(self.history) - 1, -1, -1):
             content = self.history[i].get("content")
             if isinstance(content, list) and any((p.get("audio_stream") or {}).get("id") == stream_id for p in content):
-                del self.history[:i + 1]
+                cut = i + 1
+                while cut < len(self.history) and self.history[cut].get("role") != "user":
+                    cut += 1   # never leave the talk starting with the model's reply to a turn that is gone
+                del self.history[:cut]
                 if self.voice_turn is not None:
-                    self.voice_turn["history_len"] = max(0, self.voice_turn["history_len"] - (i + 1))
+                    self.voice_turn["history_len"] = max(0, self.voice_turn["history_len"] - cut)
                 break
         await self._delete_stream(stream_id)
 
@@ -606,7 +609,10 @@ class Session:
         msgs = []
         if self.system:
             msgs.append({"role": "system", "content": self.system})
-        return msgs + self.history[-20:]
+        recent = self.history[-20:]
+        while recent and recent[0].get("role") != "user":
+            recent = recent[1:]
+        return msgs + recent
 
     async def settle_retired(self):
         """With one server slot, a new request sent while a cancelled one is still being torn down would

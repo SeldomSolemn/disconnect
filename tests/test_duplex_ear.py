@@ -551,6 +551,8 @@ class SessionEarTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(named[-1], "aud_new")
         self.assertEqual(stream_of(self.llm.requests[0][-1]), "aud_new")
         self.assertNotIn("aud_0", [stream_of(m) for m in self.llm.requests[0] if isinstance(m["content"], list)])
+        self.assertEqual(self.s.history[0]["role"], "user")
+        self.assertEqual([m["role"] for m in self.llm.requests[0] if m["role"] != "system"][0], "user")
 
 
 if __name__ == "__main__":
