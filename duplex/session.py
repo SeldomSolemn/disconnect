@@ -203,6 +203,9 @@ class Session:
         self.sent_audio_s = 0.0
         self.play_started = None
         self.candidate = None
+        self.held = None            # ear: speech during a reply that stopped while its stream is still open
+        self.voice_turn = None      # ear: the item of the last voice turn and where its message sits in the history
+        self.resumed = None         # ear: (item, stop) of the last speech that went on after a stop
         self.pending_user = []
         self.marks = {}
         self.loop = asyncio.get_running_loop()
@@ -217,7 +220,9 @@ class Session:
     async def start(self):
         self.event_worker = asyncio.create_task(self._event_loop())
         await self.input.start()
+        describe = getattr(self.input, "describe", None)
         await self.send_json({"type": "ready", "input": self.input.name, "input_rate": self.input.rate,
+                              **({"detector": describe()} if describe else {}),
                               "tts": self.tts.name, "output_rate": self.tts.rate, "format": "pcm_s16le",
                               "voice": getattr(self.tts, "voice", None), "fillers": self.fillers_on,
                               "speculate": self.spec_on, "preset": self.opts.get("preset_name")})
@@ -253,6 +258,7 @@ class Session:
             await self.drop_spec("reset")
             await self._clear_streams()
             self.history.clear()
+            self.held = self.voice_turn = self.resumed = None
             await self.send_json({"type": "reset"})
 
     # ---- state -----------------------------------------------------------------------------------------
@@ -283,6 +289,7 @@ class Session:
             return
         kind = ev["type"]
         if kind == "speech_started":
+            await self._settle_held()
             self.utt_specs = 0
             self.candidate = {"item": ev["item"], "during_reply": self.busy(), "start_ms": ev.get("audio_ms"),
                               "text": "", "decided": False, "stopped_ms": None}
@@ -313,8 +320,46 @@ class Session:
             if c and c["during_reply"] and not c["decided"]:
                 c["decided"] = True
                 await self.barge_in("(speech)", "duration")
+        elif kind == "speech_resumed":
+            await self.on_resumed(ev)
+        elif kind == "sealed":
+            if self.held is not None and self.held["item"] == ev["item"]:
+                await self._settle_held()
         elif kind == "final":
             await self.on_final(ev)
+
+    # ---- ear: an utterance that pauses and goes on -----------------------------------------------------------
+    #
+    # The ear input reports a stop after a short silence and keeps the stream open a little longer. If the caller
+    # goes on in that time, the sound goes into the same stream and the item gets another final later.
+
+    async def on_resumed(self, ev):
+        item = ev["item"]
+        self.resumed = (item, ev.get("stop", 0))
+        await self.send_json({"type": "speech_resumed"})
+        if self.held is not None and self.held["item"] == item:
+            # speech during a reply that paused: still the same candidate, and the barge-in time keeps counting
+            self.candidate = self.held
+            self.held = None
+            return
+        turn = self.voice_turn
+        if turn is not None and turn["item"] == item:
+            # the caller had not finished: drop the reply to the first part, the next final brings the whole sound
+            await self.cancel_reply("continued")
+            del self.history[turn["history_len"]:]
+            self.voice_turn = None
+            self.candidate = {"item": item, "during_reply": False, "start_ms": ev.get("audio_ms"), "text": "",
+                              "decided": False, "stopped_ms": None, "continued": True}
+        # otherwise the final of the stop before has not come yet; on_final() drops it when it does
+
+    async def _settle_held(self):
+        """Speech during a reply that stopped and did not go on: it was a listening sound."""
+        held = self.held
+        if held is None:
+            return
+        self.held = None
+        await self.send_json({"type": "backchannel", "text": "", "speech_ms": held.get("speech_ms", 0)})
+        await self._delete_stream(held.get("stream"))
 
     @staticmethod
     def _could_be_backchannel(text):
@@ -333,6 +378,18 @@ class Session:
         if fn and stream_id:
             await fn(stream_id)
 
+    async def _retire_stream(self, stream_id):
+        """Forget an old stream, and with it the part of the talk up to the message that holds it: the server
+        refuses a request that names a stream it no longer has."""
+        for i in range(len(self.history) - 1, -1, -1):
+            content = self.history[i].get("content")
+            if isinstance(content, list) and any((p.get("audio_stream") or {}).get("id") == stream_id for p in content):
+                del self.history[:i + 1]
+                if self.voice_turn is not None:
+                    self.voice_turn["history_len"] = max(0, self.voice_turn["history_len"] - (i + 1))
+                break
+        await self._delete_stream(stream_id)
+
     async def _clear_streams(self):
         streams = list(self.active_streams)
         self.active_streams.clear()
@@ -342,6 +399,8 @@ class Session:
     async def on_final(self, ev):
         text = ev["text"]
         stream_id = ev.get("audio_stream")
+        if self.resumed and self.resumed[0] == ev.get("item") and ev.get("stop", 0) <= self.resumed[1]:
+            return   # the caller went on before this final came: a later one brings the whole sound
         c = self.candidate
         self.candidate = None
         self.cancel_spec_timer()
@@ -358,14 +417,23 @@ class Session:
         if stream_id:
             if c and c["during_reply"]:
                 if c["decided"]:
-                    await self.user_turn("", marks=marks, audio_stream=stream_id)
+                    await self.user_turn("", marks=marks, audio_stream=stream_id, item=ev.get("item"))
+                    return
+                if ev.get("open"):
+                    # the caller may go on: wait until the stream is sealed before calling it a listening sound
+                    self.held = dict(c, stream=stream_id, speech_ms=ev.get("speech_ms", 0))
                     return
                 await self.send_json({"type": "backchannel", "text": "", "speech_ms": ev.get("speech_ms", 0)})
                 await self._delete_stream(stream_id)
                 return
             if self.reply_active:
                 await self.cancel_reply("new_turn")
-            await self.user_turn("", marks=marks, audio_stream=stream_id)
+            await self.user_turn("", marks=marks, audio_stream=stream_id, item=ev.get("item"))
+            return
+
+        if c and c.get("continued"):
+            # the ear did not take the rest of an utterance whose first part was already dropped from the history
+            await self.send_json({"type": "error", "message": "the ear did not take the sound; please say it again"})
             return
 
         if c and c["during_reply"]:
@@ -502,7 +570,7 @@ class Session:
                 await self.send_json({"type": "audio_clear", "why": why})
         self.reply_task = None
 
-    async def user_turn(self, text, source="voice", marks=None, audio_stream=None):
+    async def user_turn(self, text, source="voice", marks=None, audio_stream=None, item=None):
         if self.reply_task and not self.reply_task.done():
             await self.cancel_reply("new_turn")
         gen = None
@@ -521,11 +589,14 @@ class Session:
         marks = dict(marks or {})
         marks["spec"] = spec_info
         self.turn += 1
+        self.voice_turn = None
         if audio_stream:
             content = [{"type": "audio_stream", "audio_stream": {"id": audio_stream}}]
-            self.active_streams.append(audio_stream)
+            if audio_stream not in self.active_streams:
+                self.active_streams.append(audio_stream)
             while len(self.active_streams) > 10:
-                await self._delete_stream(self.active_streams.pop(0))
+                await self._retire_stream(self.active_streams.pop(0))
+            self.voice_turn = {"item": item, "history_len": len(self.history)}
         else:
             content = text
         self.history.append({"role": "user", "content": content})

@@ -10,18 +10,19 @@ An input stage is anything with this shape, so the Qwen4 streaming ear can repla
 Events (times are on the stage's own audio clock, in ms of audio fed so far):
     {"type": "speech_started", "audio_ms": int, "item": str}
     {"type": "speech_stopped", "audio_ms": int, "item": str}
-    {"type": "speech_long", "speech_ms": int, "item": str}     # optional: speech exceeded barge-in duration
+    {"type": "speech_long", "speech_ms": int, "item": str}     # optional: the speech has gone on for the barge-in time
+    {"type": "speech_resumed", "audio_ms": int, "item": str, "stop": int}   # optional: the item's speech goes on
+    {"type": "sealed", "item": str, "audio_stream": str}       # optional: the item can no longer go on
     {"type": "partial", "text": str, "item": str}              # text agreed so far, may be empty
     {"type": "final", "text": str, "item": str, "speech_ms": float}
-      (or with "audio_stream": str when the ear streams audio directly to llama-server)
+      (or with "audio_stream": str when the ear streams audio directly to llama-server; with "open": true the
+       item may still go on, and each later stop of it sends another final for the same stream; "stop" counts them)
 """
 
-import array
 import asyncio
 import glob
 import json
 import logging
-import math
 import os
 
 import aiohttp
@@ -139,45 +140,184 @@ class SpeechCppInput:
             self.reader.cancel()
 
 
+class Endpointer:
+    """Where an utterance begins, pauses, goes on and ends, from the frames of a voice detector. No I/O.
+
+    frame() takes one frame and its level and returns what follows from it, in order:
+        ("event", dict)                      an event for the session
+        ("open", item, pcm)                  begin a stream with the sound just before the speech
+        ("push", item, pcm)                  more sound of the utterance
+        ("flush", item, pcm, speech_ms, n)   the speaker stopped (stop number n of the item): push the rest and report
+                                             the stream, which stays open for hold_ms in case the speaker goes on
+        ("end", item, pcm, speech_ms, n, announce)   end the stream; announce: report it, it was not reported open
+
+    A stop comes after min_silence_ms without speech. With hold_ms above that, the item stays open: speech that
+    begins again within hold_ms of the end of the speech before it goes into the same stream ("speech_resumed"),
+    and only when hold_ms has passed is the item closed ("sealed" follows the end of its stream).
+    """
+
+    def __init__(self, frame_ms, on, off, min_speech_ms, min_silence_ms, hold_ms=0, resume_ms=None,
+                 pre_roll_bytes=0, chunk_bytes=10240, barge_interrupt_ms=1100):
+        self.frame_ms = frame_ms
+        self.on = on
+        self.off = off
+        self.min_speech_ms = min_speech_ms
+        self.min_silence_ms = min_silence_ms
+        self.hold_ms = hold_ms if hold_ms > min_silence_ms else 0
+        self.resume_ms = resume_ms if resume_ms is not None else min_speech_ms
+        self.pre_roll_bytes = pre_roll_bytes
+        self.chunk_bytes = chunk_bytes
+        self.barge_interrupt_ms = barge_interrupt_ms
+        self.t_ms = 0.0               # end of the last frame on the audio clock
+        self.state = "idle"           # idle, speech, hold
+        self.seq = 0
+        self.item = None
+        self.stops = 0                # stops of the current item so far
+        self.start_ms = 0.0
+        self.last_voiced_ms = 0.0
+        self.silence_from = None      # in speech: where the silence that is being counted began
+        self.voiced_ms = 0            # idle and hold: speech heard in a row
+        self.long_sent = False
+        self.pre_roll = bytearray()
+        self.out = bytearray()
+
+    def _chunks(self, acts):
+        while len(self.out) >= self.chunk_bytes:
+            acts.append(("push", self.item, bytes(self.out[:self.chunk_bytes])))
+            del self.out[:self.chunk_bytes]
+
+    def _long(self, acts):
+        speech_ms = self.t_ms - self.start_ms
+        if not self.long_sent and speech_ms >= self.barge_interrupt_ms:
+            self.long_sent = True
+            acts.append(("event", {"type": "speech_long", "item": self.item, "speech_ms": round(speech_ms)}))
+
+    def frame(self, pcm, level):
+        acts = []
+        self.t_ms += self.frame_ms
+        t = self.t_ms
+        if self.state == "idle":
+            self.pre_roll.extend(pcm)
+            if len(self.pre_roll) > self.pre_roll_bytes:
+                del self.pre_roll[:len(self.pre_roll) - self.pre_roll_bytes]
+            # speech begins at a frame at or above `on` and is counted on while the frames stay at or above `off`
+            if level < (self.off if self.voiced_ms else self.on):
+                self.voiced_ms = 0
+                return acts
+            self.voiced_ms += self.frame_ms
+            if self.voiced_ms < self.min_speech_ms:
+                return acts
+            self.state = "speech"
+            self.seq += 1
+            self.item = f"ear_{self.seq}"
+            self.stops = 0
+            self.start_ms = max(0.0, t - self.voiced_ms)
+            self.last_voiced_ms = t
+            self.silence_from = None
+            self.long_sent = False
+            acts.append(("event", {"type": "speech_started", "audio_ms": round(self.start_ms), "item": self.item}))
+            acts.append(("open", self.item, bytes(self.pre_roll)))
+            self.pre_roll.clear()
+            self.out.clear()
+            self.voiced_ms = 0
+        elif self.state == "speech":
+            self.out.extend(pcm)
+            self._chunks(acts)
+            if self.silence_from is None:
+                if level < self.off:
+                    self.silence_from = t - self.frame_ms
+            elif level >= self.on:
+                self.silence_from = None
+            if self.silence_from is None:
+                self.last_voiced_ms = t
+                self._long(acts)
+            elif t - self.silence_from >= self.min_silence_ms:
+                speech_ms = round(max(0.0, self.last_voiced_ms - self.start_ms))
+                tail = bytes(self.out)
+                self.out.clear()
+                self.stops += 1
+                acts.append(("event", {"type": "speech_stopped", "audio_ms": round(self.last_voiced_ms),
+                                       "item": self.item}))
+                if self.hold_ms:
+                    self.state = "hold"
+                    self.voiced_ms = 0
+                    acts.append(("flush", self.item, tail, speech_ms, self.stops))
+                else:
+                    self.state = "idle"
+                    self.voiced_ms = 0
+                    acts.append(("end", self.item, tail, speech_ms, self.stops, True))
+                    self.item = None
+        else:   # hold: the speaker stopped, the stream is still open
+            self.out.extend(pcm)
+            if level >= (self.off if self.voiced_ms else self.on):
+                self.voiced_ms += self.frame_ms
+                if self.voiced_ms >= self.resume_ms:
+                    self.state = "speech"
+                    self.silence_from = None
+                    self.last_voiced_ms = t
+                    acts.append(("event", {"type": "speech_resumed", "audio_ms": round(t - self.voiced_ms),
+                                           "item": self.item, "stop": self.stops}))
+                    self.voiced_ms = 0
+                    self._chunks(acts)
+                    self._long(acts)
+            else:
+                self.voiced_ms = 0
+                if t - self.last_voiced_ms >= self.hold_ms:
+                    # the silence since the stop is not part of the sound; its end is the lead-in of the next one
+                    self.pre_roll = bytearray(self.out[-self.pre_roll_bytes:] if self.pre_roll_bytes else b"")
+                    self.out.clear()
+                    self.state = "idle"
+                    acts.append(("end", self.item, b"", 0, self.stops, False))
+                    self.item = None
+        return acts
+
+
 class EarInput:
     """Direct audio input to the Qwen4 streaming ear (/v1/audio/streams on llama-server).
 
-    Uses a lightweight 20 ms RMS VAD to detect speech boundaries and streams 320 ms PCM16 chunks
-    directly to the ear while the user is speaking. When speech stops, ends the stream and emits a
-    final event carrying the audio_stream id so Qwen4 hears the audio without a separate ASR pass.
+    A voice detector (duplex/vad.py: Silero VAD on the CPU, or the older loudness threshold) finds the speech, and
+    the sound goes to the ear in 320 ms pieces while the caller speaks. When the caller stops, a final event names
+    the stream, so Qwen4 hears the sound itself, without a separate ASR pass. With Silero the stream stays open for
+    a moment after the stop (see Endpointer): a caller who only paused is still heard as one utterance.
     """
 
     name = "ear"
     rate = 16000
+    # per detector: speech this long begins an utterance, silence this long stops it, and the stream stays open
+    # until this long after the speech ended
+    DEFAULTS = {"silero": {"min_speech_ms": 96, "min_silence_ms": 160, "hold_ms": 800, "resume_ms": 64},
+                "rms": {"min_speech_ms": 100, "min_silence_ms": 250, "hold_ms": 0, "resume_ms": 100}}
 
-    def __init__(self, on_event, llm_url="http://127.0.0.1:8081", chunk_ms=320, pre_roll_ms=320,
-                 min_silence_ms=250, min_speech_ms=100, rms_threshold=350, barge_interrupt_ms=1100, **_):
+    def __init__(self, on_event, llm_url="http://127.0.0.1:8081", vad="silero", chunk_ms=320, pre_roll_ms=320,
+                 min_silence_ms=None, min_speech_ms=None, hold_ms=None, threshold=None, rms_threshold=350,
+                 barge_interrupt_ms=1100, vad_model=None, **_):
+        from .vad import make_vad
         self.on_event = on_event
         self.llm_url = llm_url.rstrip("/")
-        self.frame_ms = 20
-        self.frame_bytes = (self.rate * 2 * self.frame_ms) // 1000
-        self.chunk_bytes = max(self.frame_bytes, ((self.rate * 2 * chunk_ms) // 1000) & ~1)
-        self.pre_roll_bytes = ((self.rate * 2 * pre_roll_ms) // 1000) & ~1
-        self.min_silence_ms = min_silence_ms
-        self.min_speech_ms = min_speech_ms
-        self.rms_threshold = rms_threshold
-        self.barge_interrupt_ms = barge_interrupt_ms
+        vad = vad or "silero"
+        if vad == "rms":
+            self.vad = make_vad("rms", threshold=rms_threshold if threshold is None else threshold)
+        else:
+            self.vad = make_vad(vad, threshold=0.5 if threshold is None else threshold, model=vad_model)
+        d = self.DEFAULTS.get(vad, self.DEFAULTS["silero"])
+        pick = lambda v, key: d[key] if v is None else v          # noqa: E731
+        self.ep = Endpointer(
+            self.vad.frame_ms, self.vad.on, self.vad.off,
+            min_speech_ms=pick(min_speech_ms, "min_speech_ms"), min_silence_ms=pick(min_silence_ms, "min_silence_ms"),
+            hold_ms=pick(hold_ms, "hold_ms"), resume_ms=d["resume_ms"],
+            pre_roll_bytes=((self.rate * 2 * pre_roll_ms) // 1000) & ~1,
+            chunk_bytes=max(self.vad.frame_bytes, ((self.rate * 2 * chunk_ms) // 1000) & ~1),
+            barge_interrupt_ms=barge_interrupt_ms)
         self.fed_bytes = 0
-        self._processed_bytes = 0
-        self._pcm_buf = bytearray()
-        self._pre_roll = bytearray()
-        self._out_buf = bytearray()
-        self._in_speech = False
-        self._voiced_ms = 0
-        self._silence_ms = 0
-        self._start_ms = 0.0
-        self._last_voiced_ms = 0.0
-        self._long_sent = False
-        self._seq = 0
-        self._item = None
         self._http = None
         self._work_q = asyncio.Queue()
         self._worker = None
+
+    def describe(self):
+        ep = self.ep
+        return {"vad": self.vad.name, "frame_ms": self.vad.frame_ms, "threshold": self.vad.on,
+                "min_speech_ms": ep.min_speech_ms, "min_silence_ms": ep.min_silence_ms, "hold_ms": ep.hold_ms,
+                "barge_interrupt_ms": ep.barge_interrupt_ms}
 
     async def start(self):
         self._http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120))
@@ -187,79 +327,26 @@ class EarInput:
     def fed_ms(self):
         return self.fed_bytes / (self.rate * 2) * 1000.0
 
-    @staticmethod
-    def _frame_rms(frame):
-        samples = array.array("h")
-        samples.frombytes(frame)
-        if not samples:
-            return 0.0
-        return math.sqrt(sum(s * s for s in samples) / len(samples))
-
     async def feed(self, pcm):
         if not pcm:
             return
         self.fed_bytes += len(pcm)
-        self._pcm_buf.extend(pcm)
         loop = asyncio.get_running_loop()
-        while len(self._pcm_buf) >= self.frame_bytes:
-            frame = bytes(self._pcm_buf[:self.frame_bytes])
-            del self._pcm_buf[:self.frame_bytes]
-            self._processed_bytes += self.frame_bytes
-            frame_end_ms = self._processed_bytes / (self.rate * 2) * 1000.0
-            rms = self._frame_rms(frame)
+        for frame, level in self.vad.feed(pcm):
+            for act in self.ep.frame(frame, level):
+                if act[0] == "event":
+                    self.on_event(dict(act[1], at=loop.time()))
+                else:
+                    self._work_q.put_nowait(act)
 
-            if not self._in_speech:
-                self._pre_roll.extend(frame)
-                if len(self._pre_roll) > self.pre_roll_bytes:
-                    del self._pre_roll[:len(self._pre_roll) - self.pre_roll_bytes]
-                if rms >= self.rms_threshold:
-                    self._voiced_ms += self.frame_ms
-                    if self._voiced_ms >= self.min_speech_ms:
-                        self._in_speech = True
-                        self._seq += 1
-                        self._item = f"ear_{self._seq}"
-                        self._start_ms = max(0.0, frame_end_ms - self._voiced_ms)
-                        self._last_voiced_ms = frame_end_ms
-                        self._silence_ms = 0
-                        self._long_sent = False
-                        self.on_event({"type": "speech_started", "audio_ms": round(self._start_ms),
-                                       "item": self._item, "at": loop.time()})
-                        self._work_q.put_nowait(("open", self._item, bytes(self._pre_roll)))
-                        self._pre_roll.clear()
-                        self._out_buf.clear()
-                else:
-                    self._voiced_ms = 0
-            else:
-                self._out_buf.extend(frame)
-                if len(self._out_buf) >= self.chunk_bytes:
-                    n = len(self._out_buf) & ~1
-                    chunk = bytes(self._out_buf[:n])
-                    del self._out_buf[:n]
-                    self._work_q.put_nowait(("push", self._item, chunk))
-                if rms >= self.rms_threshold:
-                    self._last_voiced_ms = frame_end_ms
-                    self._silence_ms = 0
-                    speech_ms = frame_end_ms - self._start_ms
-                    if not self._long_sent and speech_ms >= self.barge_interrupt_ms:
-                        self._long_sent = True
-                        self.on_event({"type": "speech_long", "item": self._item,
-                                       "speech_ms": round(speech_ms), "at": loop.time()})
-                else:
-                    self._silence_ms += self.frame_ms
-                    if self._silence_ms >= self.min_silence_ms:
-                        self._in_speech = False
-                        self._voiced_ms = 0
-                        speech_ms = max(0.0, self._last_voiced_ms - self._start_ms)
-                        n = len(self._out_buf) & ~1
-                        tail = bytes(self._out_buf[:n])
-                        self._out_buf.clear()
-                        item = self._item
-                        self._item = None
-                        self.on_event({"type": "speech_stopped", "audio_ms": round(self._last_voiced_ms),
-                                       "item": item, "at": loop.time()})
-                        self._work_q.put_nowait(("end", item, tail, round(speech_ms)))
+    async def _post(self, path, data=None, what="push"):
+        async with self._http.post(f"{self.llm_url}{path}", data=data) as r:
+            if r.status != 200:
+                raise RuntimeError(f"{what} -> HTTP {r.status}: {(await r.text())[:200]}")
+            return await r.json()
 
     async def _stream_worker(self):
+        """The requests to the ear, one at a time and in the order the sound came."""
         loop = asyncio.get_running_loop()
         streams = {}
         while True:
@@ -268,61 +355,85 @@ class EarInput:
             try:
                 if op == "open":
                     _, item, pre_roll = job
-                    async with self._http.post(f"{self.llm_url}/v1/audio/streams") as r:
-                        if r.status != 200:
-                            raise RuntimeError(f"POST /v1/audio/streams -> HTTP {r.status}: {(await r.text())[:200]}")
-                        sid = (await r.json())["id"]
+                    sid = (await self._post("/v1/audio/streams", what="POST /v1/audio/streams"))["id"]
                     streams[item] = sid
-                    if pre_roll:
-                        n = len(pre_roll) & ~1
-                        if n:
-                            async with self._http.post(f"{self.llm_url}/v1/audio/streams/{sid}", data=pre_roll[:n]) as r:
-                                if r.status != 200:
-                                    raise RuntimeError(f"push pre-roll -> HTTP {r.status}: {(await r.text())[:200]}")
+                    n = len(pre_roll) & ~1
+                    if n:
+                        await self._post(f"/v1/audio/streams/{sid}", pre_roll[:n], "push pre-roll")
                 elif op == "push":
                     _, item, chunk = job
                     sid = streams.get(item)
-                    if sid and chunk:
-                        async with self._http.post(f"{self.llm_url}/v1/audio/streams/{sid}", data=chunk) as r:
-                            if r.status != 200:
-                                raise RuntimeError(f"push -> HTTP {r.status}: {(await r.text())[:200]}")
-                elif op == "end":
-                    _, item, tail, speech_ms = job
-                    sid = streams.pop(item, None)
+                    n = len(chunk) & ~1
+                    if sid and n:
+                        await self._post(f"/v1/audio/streams/{sid}", chunk[:n])
+                elif op == "flush":
+                    _, item, tail, speech_ms, stop = job
+                    sid = streams.get(item)
                     if not sid:
-                        self.on_event({"type": "final", "text": "", "item": item, "speech_ms": 0, "at": loop.time()})
+                        self.on_event({"type": "final", "text": "", "item": item, "speech_ms": 0, "stop": stop,
+                                       "at": loop.time()})
                         continue
                     t0 = loop.time()
-                    async with self._http.post(f"{self.llm_url}/v1/audio/streams/{sid}/end", data=tail) as r:
-                        if r.status != 200:
-                            raise RuntimeError(f"end -> HTTP {r.status}: {(await r.text())[:200]}")
-                        await r.json()
-                    ear_end_ms = round((loop.time() - t0) * 1000)
-                    self.on_event({"type": "final", "text": "", "audio_stream": sid, "item": item,
-                                   "speech_ms": speech_ms, "ear_end_ms": ear_end_ms, "at": loop.time()})
+                    n = len(tail) & ~1
+                    if n:
+                        await self._post(f"/v1/audio/streams/{sid}", tail[:n])
+                    self.on_event({"type": "final", "text": "", "audio_stream": sid, "item": item, "open": True,
+                                   "stop": stop, "speech_ms": speech_ms,
+                                   "ear_end_ms": round((loop.time() - t0) * 1000), "at": loop.time()})
+                elif op == "end":
+                    _, item, tail, speech_ms, stop, announce = job
+                    sid = streams.pop(item, None)
+                    if not sid:
+                        if announce:
+                            self.on_event({"type": "final", "text": "", "item": item, "speech_ms": 0, "stop": stop,
+                                           "at": loop.time()})
+                        else:
+                            self.on_event({"type": "sealed", "item": item, "at": loop.time()})
+                        continue
+                    t0 = loop.time()
+                    try:
+                        await self._post(f"/v1/audio/streams/{sid}/end", tail[:len(tail) & ~1], "end")
+                    finally:
+                        if not announce:
+                            self.on_event({"type": "sealed", "item": item, "audio_stream": sid, "at": loop.time()})
+                    if announce:
+                        self.on_event({"type": "final", "text": "", "audio_stream": sid, "item": item, "stop": stop,
+                                       "speech_ms": speech_ms, "ear_end_ms": round((loop.time() - t0) * 1000),
+                                       "at": loop.time()})
+                elif op == "delete":
+                    async with self._http.delete(f"{self.llm_url}/v1/audio/streams/{job[1]}") as r:
+                        await r.read()
+                elif op == "close":
+                    # streams of utterances that were still open when the session ended
+                    for sid in streams.values():
+                        async with self._http.delete(f"{self.llm_url}/v1/audio/streams/{sid}") as r:
+                            await r.read()
+                    return
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
+            except Exception:
                 log.exception("ear stream %s failed", op)
-                if op == "end":
-                    self.on_event({"type": "final", "text": "", "item": job[1], "speech_ms": 0, "at": loop.time()})
+                if op == "flush" or (op == "end" and job[5]):
+                    self.on_event({"type": "final", "text": "", "item": job[1], "speech_ms": 0, "stop": job[4],
+                                   "at": loop.time()})
 
     async def delete_stream(self, stream_id):
-        if not self._http or self._http.closed or not stream_id:
+        """Forget a stream. Goes through the same queue as the sound, so it comes after the end of that stream."""
+        if self._worker is None or not stream_id:
             return
-        try:
-            async with self._http.delete(f"{self.llm_url}/v1/audio/streams/{stream_id}") as r:
-                await r.read()
-        except Exception:
-            pass
+        self._work_q.put_nowait(("delete", stream_id))
 
     async def close(self):
         if self._worker:
-            self._worker.cancel()
+            self._work_q.put_nowait(("close",))
             try:
-                await self._worker
-            except (asyncio.CancelledError, Exception):
-                pass
+                await asyncio.wait_for(self._worker, 3)
+            except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+                self._worker.cancel()
+                try:
+                    await self._worker
+                except (asyncio.CancelledError, Exception):
+                    pass
             self._worker = None
         if self._http:
             await self._http.close()

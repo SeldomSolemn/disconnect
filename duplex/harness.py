@@ -113,7 +113,18 @@ class Client:
         return None
 
 
-async def one_turn(url, clip, fillers, input_name=None):
+def stage_options(args):
+    """The ear input's detector and times a run asks for, as fields of the start message."""
+    out = {}
+    if getattr(args, "vad", None):
+        out["vad"] = args.vad
+    for key in ("min_silence_ms", "hold_ms"):
+        if getattr(args, key, None) is not None:
+            out[key] = getattr(args, key)
+    return out
+
+
+async def one_turn(url, clip, fillers, input_name=None, stage=None):
     pcm = read_wav(clip)
     speech_end_sample = trim_end(pcm)
     async with aiohttp.ClientSession() as http:
@@ -122,6 +133,7 @@ async def one_turn(url, clip, fillers, input_name=None):
             start_msg = {"type": "start", "fillers": fillers}
             if input_name:
                 start_msg["input"] = input_name
+            start_msg.update(stage or {})
             await ws.send_str(json.dumps(start_msg))
             await c.wait_for(lambda e: e["type"] == "ready", 10)
             # time of the acoustic end of speech on the wall clock, from when the clip started going out
@@ -142,12 +154,21 @@ async def one_turn(url, clip, fillers, input_name=None):
                     break
                 await ws.send_bytes(b"\0" * step)
                 await asyncio.sleep(step_s)
-            final = next((e for e in c.events if e["type"] == "transcript" and e.get("final")), None)
-            begin = next((e for e in c.events if e["type"] == "audio_begin" and e.get("kind") == "speech"), None)
-            filler = next((e for e in c.events if e["type"] == "audio_begin" and e.get("kind") == "filler"), None)
-            first_delta = next((e for e in c.events if e["type"] == "reply_delta"), None)
+            # an utterance that pauses can stop more than once (ear input): the reply follows its last final
+            finals = [e for e in c.events if e["type"] == "transcript" and e.get("final")]
+            final = finals[-1] if finals else None
+            after = [e for e in c.events if final is None or e["_at"] >= final["_at"]]
+            begin = next((e for e in after if e["type"] == "audio_begin" and e.get("kind") == "speech"), None)
+            filler = next((e for e in after if e["type"] == "audio_begin" and e.get("kind") == "filler"), None)
+            first_delta = next((e for e in after if e["type"] == "reply_delta"), None)
+            stops = [e for e in c.events if e["type"] == "speech_stopped"]
             res = {"clip": clip, "transcript": final and final.get("text"),
                    "reply": done and done.get("text"), "error": done is None or done["type"] == "error"}
+            res["stops"] = len(stops)
+            res["resumed"] = sum(1 for e in c.events if e["type"] == "speech_resumed")
+            if stops:
+                # when the detector said the speech had ended, after its acoustic end
+                res["eos_to_stop_ms"] = round((stops[-1]["_at"] - t_eos) * 1000)
             if final:
                 res["eos_to_final_ms"] = round((final["_at"] - t_eos) * 1000)
                 res["server_stop_event_after_end_ms"] = final.get("stop_event_after_end_ms")
@@ -202,7 +223,7 @@ async def latency(args):
     results = []
     for i in range(args.repeat):
         for clip in args.clips:
-            r = await one_turn(args.url, clip, args.fillers, getattr(args, "input", None))
+            r = await one_turn(args.url, clip, args.fillers, getattr(args, "input", None), stage_options(args))
             results.append(r)
             print(json.dumps(r), flush=True)
     print()
@@ -214,7 +235,8 @@ async def latency(args):
     for r in results:
         specs[r.get("spec", "none")] = specs.get(r.get("spec", "none"), 0) + 1
     print(f"speculation {specs}")
-    for key in ("eos_to_final_ms", "final_to_first_token_ms", "eos_to_first_token_ms",
+    print(f"stops per turn {[r.get('stops') for r in results]}")
+    for key in ("eos_to_stop_ms", "eos_to_final_ms", "final_to_first_token_ms", "eos_to_first_token_ms",
                 "final_to_first_audio_ms", "eos_to_first_audio_ms",
                 "eos_to_first_audio_byte_ms", "eos_to_first_filler_ms"):
         print(f"{key:28s} {summarize(results, key)}")
@@ -237,6 +259,7 @@ async def barge(args):
                 bstart = {"type": "start"}
                 if getattr(args, "input", None):
                     bstart["input"] = args.input
+                bstart.update(stage_options(args))
                 await ws.send_str(json.dumps(bstart))
                 await c.wait_for(lambda e: e["type"] == "ready", 10)
                 await c.stream(q, tail_s=0)
@@ -259,6 +282,8 @@ async def barge(args):
                 finals = [e.get("text") for e in after if e["type"] == "transcript" and e.get("final")]
                 clear = next((e for e in after if e["type"] == "audio_clear"), None)
                 row = {"kind": kind, "clip": clip.split("/")[-1], "heard": finals,
+                       "speech_events": [e["type"] for e in after
+                                         if e["type"] in ("speech_started", "speech_stopped", "speech_resumed")],
                        "interrupted": bool(interrupted), "interrupted_by": interrupted and interrupted.get("by"),
                        "backchannel": bool(backch), "audio_clear": bool(clear),
                        "second_reply": [e.get("text") for e in after if e["type"] == "reply_done"]}
@@ -270,4 +295,36 @@ async def barge(args):
     ok = all((r["kind"] == "backchannel" and r.get("backchannel") and not r.get("interrupted")) or
              (r["kind"] == "interrupt" and r.get("interrupted")) for r in report)
     print("all as expected" if ok else "some cases not as expected")
+    times = [r["interrupt_after_injection_start_ms"] for r in report if "interrupt_after_injection_start_ms" in r]
+    if times:
+        print(f"interrupt after the start of the interrupting clip, ms: {times}")
+    if getattr(args, "json", None):
+        with open(args.json, "w") as f:
+            json.dump(report, f, indent=1)
     return 0 if ok else 1
+
+
+def vad_report(args):
+    """Where a detector hears speech in each clip, with the ear input's rule for stops, without any server."""
+    from .inputs import EarInput, Endpointer
+    from .vad import make_vad
+    for clip in args.clips:
+        pcm = read_wav(clip)
+        vad = make_vad(args.vad)
+        d = dict(EarInput.DEFAULTS[args.vad])
+        if args.min_silence_ms is not None:
+            d["min_silence_ms"] = args.min_silence_ms
+        if args.hold_ms is not None:
+            d["hold_ms"] = args.hold_ms
+        ep = Endpointer(vad.frame_ms, vad.on, vad.off, pre_roll_bytes=10240, **d)
+        out = []
+        for frame, level in vad.feed(pcm + b"\0" * 64000):
+            for act in ep.frame(frame, level):
+                if act[0] == "event":
+                    ev = act[1]
+                    out.append(f"{ev['type'].replace('speech_', '')} {ev.get('audio_ms', ev.get('speech_ms'))}"
+                               f"@{round(ep.t_ms)}")
+                elif act[0] == "end" and not act[5]:
+                    out.append(f"sealed@{round(ep.t_ms)}")
+        print(f"{clip.split('/')[-1]:20s} {len(pcm) // 32:5d} ms, speech ends {trim_end(pcm) // 16:5d}: {', '.join(out) or 'no speech'}")
+    return 0

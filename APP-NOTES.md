@@ -8,7 +8,7 @@ local branch `duplex-voice`. It is a separate process on 127.0.0.1:8652 and does
 
     cd ~/code/disconnect-duplex
     python3 -m duplex serve [--fillers] [--filler-after-ms 600] [--voice Harper] [--tts phonon|silent]
-                            [--input speechcpp] [--llm http://127.0.0.1:8081] [--reasoning-effort low]
+                            [--input speechcpp|ear] [--llm http://127.0.0.1:8081] [--reasoning-effort low]
 
     # latency harness: clips are 16 kHz mono 16-bit WAV, streamed in real time
     python3 -m duplex latency --clips clip1.wav clip2.wav --repeat 5 [--fillers] [--json out.json]
@@ -73,7 +73,7 @@ If the first frame is binary audio, it is treated as audio and defaults are used
 | `transcript` | `text`, `final`. A final one adds `stop_event_after_end_ms` and `final_after_end_ms`, measured on the audio clock from the VAD end of speech |
 | `backchannel` | speech during a reply that was only a listening sound; the reply continues |
 | `interrupted` | `by`: "partial" or "final". The reply was cut |
-| `audio_clear` | `why`: "barge_in", "client", "new_turn" or "reset". Drop all queued reply audio now |
+| `audio_clear` | `why`: "barge_in", "client", "new_turn", "reset", or "continued" (ear input: the caller went on speaking after a pause, the reply to the first part is void). Drop all queued reply audio now |
 | `reply_delta` | `turn`, `text`: reply text as the model writes it |
 | `audio_begin` | `turn`, `index`, `kind` "speech" or "filler", `text` (what is spoken), `bytes`, `rate` 24000. The binary frames that follow, until the next `audio_begin`, `audio_end` or `audio_clear`, are this chunk. The first speech chunk of a turn carries `timing` |
 | `audio_end` | `turn`: all audio of the reply has been sent |
@@ -140,6 +140,72 @@ these events.
 
 TTS stages are in `duplex/tts.py`: `rate`, `await synth(text) -> pcm`, `cancel()`, registered in `TTS`.
 
+## The ear input and its voice detector
+
+`--input ear` sends the caller's speech to llama-server's streaming ear (`--llm` must be a server started with
+`--ear`). There is no transcript, so the turn taking uses only where speech starts and stops.
+
+    python3 -m duplex serve --input ear --llm http://127.0.0.1:8097
+                            [--ear-vad silero|rms] [--ear-min-silence-ms N] [--ear-hold-ms N] [--ear-barge-ms N]
+    python3 -m duplex vad [--vad silero|rms] [--min-silence-ms N] [--hold-ms N] clip.wav ...   # offline, no server
+
+The `start` frame may carry `vad`, `min_silence_ms`, `hold_ms`, `min_speech_ms` and `barge_interrupt_ms` for its
+session. `ready` has `detector`, the settings in use. The harness commands take `--vad`, `--min-silence-ms` and
+`--hold-ms`.
+
+- `silero` (default): Silero VAD v6.2 from `duplex/models/silero-vad-309K-v6.2-F32.gguf` (pinned by SHA-256, see
+  `duplex/models/README.md`), run in NumPy on the CPU inside the server, about 0.4 ms for a frame of 32 ms. No
+  download, no other process. It needs NumPy.
+- `rms`: the detector the ear input had before, by volume (20 ms frames, threshold 350, 250 ms of silence, no hold).
+
+How an utterance ends with `silero`:
+
+- Speech starts at the first frame with a probability of 0.5 or more, once 96 ms of it stayed above 0.35.
+- Speech stops after `min_silence_ms` below 0.35: `speech_stopped`, and a `final` with `"open": true`. The reply
+  starts now. The sound stream to the ear stays open for `hold_ms`.
+- If the caller speaks again within `hold_ms`, it is the same utterance: `speech_resumed` (same `item`), a reply
+  that was started for it is dropped (`audio_clear` with `why` "continued") and its turn is taken out of the
+  history. The next stop gives a new `final` for the whole utterance.
+- After `hold_ms` without speech the stream ends: `sealed`. Speech after that is a new utterance.
+
+Events of the stage, besides the ones above:
+
+    {"type": "speech_resumed", "audio_ms": int, "item": str, "stop": int}   # the stop with this number is void
+    {"type": "final", ..., "open": bool, "stop": int}                       # open: a later final may replace it
+    {"type": "sealed", "item": str}                                         # the utterance can no longer go on
+    {"type": "speech_long", "audio_ms": int, "item": str}                   # see below
+
+While a reply is thought of or played:
+
+- An utterance interrupts once it has lasted `barge_interrupt_ms` (1,100 ms) from its start and the caller is
+  speaking at that moment (`speech_long`, `interrupted` by "duration"). A pause inside it does not start the count
+  again: "Wait, stop. Tell me about rivers instead." is one utterance and interrupts when its second part begins.
+- A shorter one is a listening sound. It is called so (`backchannel`) only when it is sealed, or when the next
+  utterance starts, since the caller may still go on.
+- A hummed "mm-hm" is often not speech for Silero at all: no event, and the reply goes on.
+
+Measured with the harness against one llama-server with the ear (Q4_K-encQ8, experts of the ear in RAM), the old
+code of the ear input against the new one. Clips are sent in real time. Times in ms.
+
+| | `rms` (before) | `silero`, 256 ms of silence | `silero`, 160 ms (default) |
+|---|---|---|---|
+| End of speech to the final, three questions, p50 (min to max) | 254 (220 to 533), 9 turns | 349 (326 to 386), 9 turns | 258 (246 to 276), 6 turns |
+| End of speech to first reply audio, p50 | 1,444 | 1,706 | 1,892 |
+| A speaker of four sentences with pauses of up to 0.4 s (7.7 s) | answered after the first sentence, 4.65 s before the end | one turn, the whole sound heard, final 450 after the end | one turn, the whole sound heard, final 304 after the end |
+| Stops inside that sound that a reply was started for and dropped | none (the turn was cut) | 2 | 3 |
+| "Wait, stop. Tell me about rivers instead." during a reply: cut after | 2,461 | 1,462 | 1,442 |
+| "Actually, what about the longest river?" during a reply: cut after | 1,941 | 1,262 | 1,262 |
+| Nine listening sounds during a reply ("yeah", "okay", "uh huh, yeah", ...) | none interrupts | none interrupts | none interrupts |
+
+- The time to the first reply audio is mostly the model and the speech output. It differs from run to run by more
+  than the detectors do (the model thinks for 0.3 to 1.9 s at "low" effort).
+- Both interruptions are cut by duration, at the first speech after 1,100 ms from the start of the utterance.
+  "Wait, stop." is 0.74 s of speech and 0.54 s of silence, and "Uh huh, yeah." is 0.96 s of speech, so a rule
+  that sees no words cannot cut before the second part starts, about 1.4 s into the clip. The transcript path
+  (`--input speechcpp`) cuts at about 1.1 s because it reads the word "wait".
+- Silero's probability stays high for about 100 ms after the speech ends. The stop comes at that time plus
+  `min_silence_ms`.
+
 ## Known limits
 
 - Glimmer sleeps after 300 s idle (`--sleep-idle-seconds 300`) and takes about 100 s to reload when the next
@@ -148,3 +214,10 @@ TTS stages are in `duplex/tts.py`: `rate`, `await synth(text) -> pcm`, `cancel()
 - At "low" reasoning effort Glimmer still thinks before answering: final transcript to first token was
   about 1.5 s p50 in the harness.
 - Silero VAD waits 500 ms of silence before end of speech, and often misses a hummed "mm-hm".
+- Ear input: a reply to the first part of an utterance is started and dropped when the caller goes on within
+  `hold_ms` (800). After that time, or after the model has begun to think, more speech is a new utterance and the
+  duration rule decides, so a short afterthought ("... in French") during a reply counts as a listening sound.
+- Ear input: llama-server keeps the sound streams of the conversation. Past ten of them the oldest is deleted
+  together with the turns up to it, since the server answers 400 for a message that names a deleted stream.
+- Ear input: with other speakers or music in the room Silero hears speech where the volume rule heard only noise
+  above its threshold, and the other way round. Neither was measured with noise.

@@ -1,6 +1,7 @@
 """Duplex voice prototype: a WebSocket endpoint on 127.0.0.1:8652.
 
-    python3 -m duplex serve [--port 8652] [--input speechcpp] [--tts phonon] [--voice Harper] [--fillers]
+    python3 -m duplex serve [--port 8652] [--input speechcpp|ear] [--tts phonon] [--voice Harper] [--fillers]
+                            [--ear-vad silero|rms] [--ear-min-silence-ms N] [--ear-hold-ms N]
 
 Loopback only. It has no sign-in of its own; reaching it from a phone goes through the gateway's auth later.
 """
@@ -16,6 +17,7 @@ import wave
 from aiohttp import WSMsgType, web
 
 from .inputs import INPUTS, make_input
+from .vad import VADS
 from .llm import LLM
 from .session import Session
 from .tts import TTS, make_tts
@@ -79,16 +81,33 @@ async def duplex_ws(request):
         input_name = start.get("input", cfg["input"])
         if input_name not in INPUTS:
             raise ValueError(f"unknown input stage {input_name!r}")
+        # the voice detector of the ear input and its times; a start message may pick them for its session
+        stage_kw = dict(cfg.get("ear") or {})
+        if "vad" in start:
+            if start["vad"] not in VADS:
+                raise ValueError(f"unknown voice detector {start['vad']!r}")
+            if start["vad"] != stage_kw.get("vad"):
+                stage_kw = {"vad": start["vad"]}      # the times of one detector are not those of the other
+        for key in ("min_silence_ms", "hold_ms", "min_speech_ms", "barge_interrupt_ms"):
+            if isinstance(start.get(key), (int, float)) and not isinstance(start.get(key), bool):
+                stage_kw[key] = start[key]
     except Exception as exc:
         await send_json({"type": "error", "message": str(exc)})
         await ws.close()
         return ws
 
     def input_factory(cb):
-        return make_input(input_name, cb, llm_url=cfg["llm"])
+        if input_name != "ear":
+            return make_input(input_name, cb, llm_url=cfg["llm"])
+        return make_input(input_name, cb, llm_url=cfg["llm"], **stage_kw)
 
-    session = Session(send_json, send_audio, input_factory, tts, request.app["llm"],
-                      fillers=request.app["fillers"], opts=opts)
+    try:
+        session = Session(send_json, send_audio, input_factory, tts, request.app["llm"],
+                          fillers=request.app["fillers"], opts=opts)
+    except Exception as exc:    # e.g. the voice detector's model file is missing, or NumPy is
+        await send_json({"type": "error", "message": f"the input stage could not be made: {exc}"})
+        await ws.close()
+        return ws
     if isinstance(start.get("system"), str) and start["system"].strip():
         session.system = start["system"]  # the client's own prompt replaces the preset for this session
     elif cfg.get("preset_text"):
@@ -115,7 +134,7 @@ async def duplex_ws(request):
 async def health(request):
     cfg = request.app["cfg"]
     return web.json_response({"ok": True, "input": cfg["input"], "tts": cfg["tts"], "llm": cfg["llm"],
-                              "inputs": sorted(INPUTS), "tts_stages": sorted(TTS),
+                              "inputs": sorted(INPUTS), "tts_stages": sorted(TTS), "ear": cfg.get("ear"),
                               "reasoning_effort": cfg["reasoning_effort"], "max_tokens": cfg["max_tokens"],
                               "speculate": cfg["session"].get("speculate"),
                               "preset": {"name": cfg.get("preset_name"), "path": cfg.get("preset_path"),
@@ -180,6 +199,16 @@ def main(argv=None):
                    help="do not start the model on partial transcripts while the user is talking")
     s.add_argument("--spec-stable-ms", type=int, default=300,
                    help="a partial transcript counts as stable after this long without changing")
+    s.add_argument("--ear-vad", default="silero", choices=sorted(VADS),
+                   help="voice detector of --input ear: silero (Silero VAD on the CPU, the file in duplex/models/) "
+                        "or rms (the earlier loudness threshold)")
+    s.add_argument("--ear-min-silence-ms", type=int, default=None,
+                   help="--input ear: silence that ends an utterance (default: 160 with silero, 250 with rms)")
+    s.add_argument("--ear-hold-ms", type=int, default=None,
+                   help="--input ear: speech that begins again this long after the last speech still belongs to the "
+                        "same utterance (default: 800 with silero; 0 with rms, where a stop is final)")
+    s.add_argument("--ear-barge-ms", type=int, default=None,
+                   help="--input ear: speech during a reply interrupts once it has gone on this long (default 1100)")
     s.add_argument("--fillers", action="store_true", help="play a canned filler if the reply audio is late")
     s.add_argument("--filler-after-ms", type=int, default=1000,
                    help="play a filler if no answer token has come this long after the final transcript")
@@ -190,12 +219,24 @@ def main(argv=None):
     h.add_argument("--fillers", action="store_true")
     h.add_argument("--json", default=None, help="write the raw results here")
     h.add_argument("--input", default=None, choices=sorted(INPUTS))
+    h.add_argument("--vad", default=None, choices=sorted(VADS), help="voice detector of the ear input for this run")
+    h.add_argument("--min-silence-ms", type=int, default=None, help="ear input: silence that ends an utterance")
+    h.add_argument("--hold-ms", type=int, default=None, help="ear input: how long a stopped utterance may go on")
     b = sub.add_parser("barge", help="run the barge-in and backchannel checks against a running server")
     b.add_argument("--url", default="ws://127.0.0.1:8652/duplex")
     b.add_argument("--question", required=True)
     b.add_argument("--backchannel", nargs="+", default=[])
     b.add_argument("--interrupt", nargs="+", default=[])
     b.add_argument("--input", default=None, choices=sorted(INPUTS))
+    b.add_argument("--vad", default=None, choices=sorted(VADS), help="voice detector of the ear input for this run")
+    b.add_argument("--json", default=None, help="write the raw results here")
+    b.add_argument("--min-silence-ms", type=int, default=None, help="ear input: silence that ends an utterance")
+    b.add_argument("--hold-ms", type=int, default=None, help="ear input: how long a stopped utterance may go on")
+    v = sub.add_parser("vad", help="print where a voice detector hears speech in WAVE files (16 kHz mono 16-bit)")
+    v.add_argument("clips", nargs="+")
+    v.add_argument("--vad", default="silero", choices=sorted(VADS))
+    v.add_argument("--min-silence-ms", type=int, default=None)
+    v.add_argument("--hold-ms", type=int, default=None)
     args = p.parse_args(argv)
 
     if args.cmd == "serve":
@@ -211,6 +252,14 @@ def main(argv=None):
         cfg["preset_text"] = load_preset(args.preset)
         cfg["preset_name"] = os.path.basename(args.preset) if args.preset else None
         cfg["warm"] = not args.no_warm
+        cfg["ear"] = {"vad": args.ear_vad}
+        for key, value in (("min_silence_ms", args.ear_min_silence_ms), ("hold_ms", args.ear_hold_ms),
+                           ("barge_interrupt_ms", args.ear_barge_ms)):
+            if value is not None:
+                cfg["ear"][key] = value
+        if args.input == "ear" and args.ear_vad == "silero":
+            from .vad import SileroVad
+            SileroVad()     # fail at the start, not at the first call, if NumPy or the model file is missing
         web.run_app(build_app(cfg), host=args.host, port=args.port, print=lambda *a: print(*a, flush=True))
         return 0
     from . import harness
@@ -218,4 +267,6 @@ def main(argv=None):
         return asyncio.run(harness.latency(args))
     if args.cmd == "barge":
         return asyncio.run(harness.barge(args))
+    if args.cmd == "vad":
+        return harness.vad_report(args)
     return 1
