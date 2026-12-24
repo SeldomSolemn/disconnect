@@ -117,15 +117,8 @@ final class VoiceSheet {
         }));
         if (voices.size() > 1) {
             LinearLayout[] who = new LinearLayout[1];
-            who[0] = Rows.choice(a, R.drawable.ic_person, "Voice", null, active, true, () -> {
-                Menu menu = new Menu(a);
-                for (String name : voices) menu.pick(name, null, name.equals(active), () -> {
-                    a.prefs.setVoiceName(name);
-                    a.voiceChanged();
-                    voice.preview(name); // a sample of it, said on the phone
-                });
-                menu.show(who[0], true);
-            });
+            // the voices page: every voice, to scroll through and try, without the sheet closing on each choice
+            who[0] = Rows.link(a, R.drawable.ic_person, "Voice", null, active, () -> VoicesActivity.open(a));
             Rows.add(controls, who[0]);
         }
         body.addView(controls, Rows.gap(a, body.getChildCount() == 0 ? 0 : 18));

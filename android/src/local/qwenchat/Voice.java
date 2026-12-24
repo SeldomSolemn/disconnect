@@ -600,12 +600,22 @@ final class Voice {
             if (talking) stopSpeaker();
             talking = true;
             previewing = true;
+            previewName = name;
             paused = false;
             mine = saying;
         }
         focus(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK);
         mouth.execute(() -> previewSpeak(mine, name));
         changed();
+    }
+
+    private String previewName; // the voice of the sample being said; guarded by `lock`
+
+    /** The voice whose sample is being said now, from the voices page or the voice sheet; null when none is. */
+    String previewingVoice() {
+        synchronized (lock) {
+            return previewing && talking ? previewName : null;
+        }
     }
 
     /** A sample of a voice stops; an answer that is being read goes on. Main thread. */

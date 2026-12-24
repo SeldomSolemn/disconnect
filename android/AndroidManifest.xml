@@ -163,6 +163,12 @@
             android:exported="false"
             android:launchMode="singleTop" />
 
+        <!-- the voices page: choosing among the voices of the voices file, with a sample of each -->
+        <activity
+            android:name=".VoicesActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize|stateAlwaysHidden" />
+
         <activity
             android:name=".SetupActivity"
             android:exported="false"

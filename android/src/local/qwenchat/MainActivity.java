@@ -547,6 +547,7 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
         };
         app.voice.attach(this);
         app.voice.files.store.changed = this::voiceChanged;
+        if (voiceSheet != null) voiceSheet.run(); // back from the voices page: the voice chosen there
         PhoneService.seen(this);
         renderStatus();
         resync();
