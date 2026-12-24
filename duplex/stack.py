@@ -213,6 +213,21 @@ class ModelStarter:
         pid, argv = found[0]
         return pid, mode_of(argv)
 
+    async def sleeping(self):
+        """Whether llama-server is asleep (--sleep-idle-seconds): it has unloaded the model, but /health still says ok.
+
+        /props says so in "is_sleeping" and can be asked while it sleeps without waking it. False when it does
+        not say, or cannot be asked.
+        """
+        try:
+            async with self.http.get(f"{self.url}/props") as r:
+                if r.status != 200:
+                    return False
+                props = await r.json(content_type=None)
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError):
+            return False
+        return isinstance(props, dict) and props.get("is_sleeping") is True
+
     async def slots_busy(self):
         try:
             async with self.http.get(f"{self.url}/slots") as r:

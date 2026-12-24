@@ -11,6 +11,7 @@ llama-tts (b13190, 11 Dec 2026) is older than Phonon's tuned settings and stops 
 
 import asyncio
 import io
+import struct
 import os
 import tempfile
 import wave
@@ -116,3 +117,65 @@ def make_tts(name, **kw):
     stage = TTS[name](**kw)
     stage.check()
     return stage
+
+
+def phonon_voice_names(path=PHONON_VOICES):
+    """The voice names in a Phonon voices file: the tensors named "voice.<name>". None if it cannot be read."""
+    try:
+        with open(path, "rb") as f:
+            if f.read(4) != b"GGUF":
+                return None
+            _, n_tensors, n_kv = struct.unpack("<IQQ", f.read(20))
+
+            def rstr():
+                n = struct.unpack("<Q", f.read(8))[0]
+                return f.read(n).decode("utf-8", "replace")
+
+            sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+
+            def skip(t):
+                if t in sizes:
+                    f.seek(sizes[t], 1)
+                elif t == 8:
+                    rstr()
+                elif t == 9:
+                    et = struct.unpack("<I", f.read(4))[0]
+                    n = struct.unpack("<Q", f.read(8))[0]
+                    for _ in range(n):
+                        skip(et)
+                else:
+                    raise ValueError(f"unknown GGUF value type {t}")
+
+            for _ in range(n_kv):
+                rstr()
+                skip(struct.unpack("<I", f.read(4))[0])
+            names = []
+            for _ in range(n_tensors):
+                name = rstr()
+                n_dims = struct.unpack("<I", f.read(4))[0]
+                f.seek(8 * n_dims + 4 + 8, 1)
+                if name.startswith("voice."):
+                    names.append(name[len("voice."):])
+            return names
+    except (OSError, ValueError, struct.error):
+        return None
+
+
+def pick_voice(wanted, default, path=PHONON_VOICES):
+    """The voice a start message asks for, if the voices file has it; otherwise the server's own voice.
+
+    A name the file does not have makes llama-tts exit with an error, which would leave the call without sound,
+    so it is not passed on. An empty name, or something that is not a name, is the server's voice too.
+    """
+    if not isinstance(wanted, str) or not wanted.strip():
+        return default
+    wanted = wanted.strip()
+    if wanted == default:
+        return default
+    names = phonon_voice_names(path)
+    if names is not None and wanted in names:
+        return wanted
+    # a name the file does not have, or a file whose names cannot be read: the server's voice, which is known to work
+    print(f"voice {wanted!r} is not used ({'voices: ' + ', '.join(names) if names is not None else 'the voices file cannot be read'});"
+          f" using {default!r}", flush=True)
+    return default

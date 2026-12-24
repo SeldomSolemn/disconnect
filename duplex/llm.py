@@ -31,7 +31,7 @@ class LLM:
             body["reasoning_effort"] = self.reasoning_effort
         try:
             async with self.http.post(f"{self.url}/v1/chat/completions", json=body,
-                                      timeout=aiohttp.ClientTimeout(total=600)) as r:
+                                      timeout=aiohttp.ClientTimeout(total=600, sock_read=600)) as r:
                 text = await r.text()
                 if r.status != 200:
                     return {"ok": False, "status": r.status, "error": text[:200]}

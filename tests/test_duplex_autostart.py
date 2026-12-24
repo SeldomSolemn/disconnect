@@ -47,6 +47,9 @@ class H(BaseHTTPRequestHandler):
             code, body = (200, {"status": "ok"}) if time.monotonic() - started >= delay else (503, {"status": "loading"})
         elif self.path == "/slots":
             code, body = 200, [{"id": 0, "is_processing": os.path.exists(os.path.join(state, "busy"))}]
+        elif self.path == "/props":
+            # as llama-server: is_sleeping, and asking does not wake it
+            code, body = 200, {"is_sleeping": os.path.exists(os.path.join(state, "sleeping"))}
         else:
             code, body = 404, {}
         data = json.dumps(body).encode()
@@ -54,6 +57,12 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or 0); self.rfile.read(n)
+        asleep = os.path.join(state, "sleeping")
+        if os.path.exists(asleep):
+            # as llama-server: a request wakes it, and is answered once the model is loaded again
+            time.sleep(float(open(asleep).read() or 0))
+            os.remove(asleep)
+            with open(os.path.join(state, "wakes"), "a") as f: f.write("woke\n")
         with open(os.path.join(state, "posts"), "a") as f: f.write(self.path + "\n")
         data = json.dumps({"choices": [{"message": {"content": "x"}}], "usage": {"prompt_tokens": 7}}).encode()
         self.send_response(200); self.send_header("Content-Type", "application/json")
@@ -448,3 +457,77 @@ class CallTest(Base):
         self.assertTrue(cfg["warm_result"]["ok"])
         await ws.close()
 
+
+
+class VoiceAndWakeTest(CallTest):
+    """The voice named in {"type": "start"}, and waking a sleeping llama-server before "ready"."""
+
+    async def call_with(self, client, start):
+        ws = await client.ws_connect("/duplex")
+        await ws.send_str(json.dumps(start))
+        msg = await asyncio.wait_for(ws.receive(), 30)
+        return ws, msg
+
+    def wakes(self):
+        p = os.path.join(self.state, "wakes")
+        return Path(p).read_text().count("\n") if os.path.exists(p) else 0
+
+    async def test_the_voice_in_start_is_the_voice_of_the_call(self):
+        await self.start_model()
+        client, cfg = await self.duplex()
+        for wanted, spoken in (("Tilly", "Tilly"), ("Zoey", "Zoey"), ("NoSuchVoice", "Harper"), ("", "Harper"),
+                               (7, "Harper"), (None, "Harper")):
+            ws, msg = await self.call_with(client, {"type": "start", "voice": wanted})
+            ready = json.loads(msg.data)
+            self.assertEqual(ready["type"], "ready", ready)
+            self.assertEqual(ready["voice"], spoken, (wanted, ready))
+            await ws.close()
+        # no voice in start: the server's own
+        ws, msg = await self.call(client)
+        self.assertEqual(json.loads(msg.data)["voice"], "Harper")
+        await ws.close()
+
+    async def test_a_sleeping_model_is_woken_and_the_preset_preloaded_before_ready(self):
+        await self.start_model()
+        client, cfg = await self.duplex()          # warms the preset at its start
+        ws, msg = await self.call(client)          # awake and warmed: no preload again
+        self.assertEqual(json.loads(msg.data)["type"], "ready")
+        await ws.close()
+        posts = self.posts()
+        Path(os.path.join(self.state, "sleeping")).write_text("1.5")   # waking takes 1.5 s
+        t0 = time.monotonic()
+        ws = await client.ws_connect("/duplex")
+        await ws.send_str(json.dumps({"type": "start"}))
+        # while it wakes, nothing is sent: the phone stays on "Connecting..."
+        with self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(ws.receive(), 0.7)
+        msg = await asyncio.wait_for(ws.receive(), 30)
+        took = time.monotonic() - t0
+        self.assertEqual(json.loads(msg.data)["type"], "ready", msg)
+        self.assertGreaterEqual(took, 1.5)
+        self.assertEqual(self.wakes(), 1)
+        self.assertEqual(self.posts(), posts + 1)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "sleeping")))
+        self.assertTrue(cfg["warm_result"]["ok"])
+        self.assertEqual(self.calls(), [])
+        await ws.close()
+        # awake again: the next call does not preload again
+        posts = self.posts()
+        ws, msg = await self.call(client)
+        self.assertEqual(json.loads(msg.data)["type"], "ready")
+        self.assertEqual(self.posts(), posts)
+        await ws.close()
+
+    async def test_calls_that_arrive_together_wake_the_model_once(self):
+        await self.start_model()
+        client, cfg = await self.duplex()
+        ws, msg = await self.call(client)
+        await ws.close()
+        posts = self.posts()
+        Path(os.path.join(self.state, "sleeping")).write_text("1.0")
+        results = await asyncio.gather(self.call(client), self.call(client))
+        for ws, msg in results:
+            self.assertEqual(json.loads(msg.data)["type"], "ready", msg)
+            await ws.close()
+        self.assertEqual(self.wakes(), 1)
+        self.assertEqual(self.posts(), posts + 1)

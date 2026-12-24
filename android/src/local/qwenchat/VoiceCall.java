@@ -20,8 +20,9 @@ import java.util.concurrent.ArrayBlockingQueue;
  * the spoken reply coming down as it is made (duplex/ in this repository; the messages are in APP-NOTES.md).
  *
  * The server does the hearing, decides whose turn it is, and has the instructions for the model: the visible preset
- * file it was started with. The app sends none of its own; its first message is {"type": "start"} and nothing else.
- * How hard the model thinks is the server's setting too.
+ * file it was started with. The app sends none of its own; its first message is {"type": "start"}, with the voice
+ * chosen in the app ("voice") when there is one, so the call speaks in that voice. How hard the model thinks is the
+ * server's setting too.
  *
  * A call is not a chat. The model remembers it for as long as the connection lasts, and nobody writes it down, so a
  * lost connection ends the call: another one could not go on where this one stopped.
@@ -34,7 +35,9 @@ final class VoiceCall {
 
     /** The port of the voice server when the app is tried over a cable (adb reverse), without the proxy in front. */
     static final int LOCAL_PORT = 8652;
-    private static final int CONNECT_MS = 12_000, READY_MS = 10_000;
+    /** Opening the connection. Waiting for "ready" after it: the server may be starting the voice model (about
+     *  40 s from cold) or waking it from sleep (about a minute), and says "ready" only once it is awake. */
+    private static final int CONNECT_MS = 12_000, READY_MS = 120_000;
     private static final int UNSENT_MOST = 100; // 2 s of sound: more than that is too old to be worth sending
 
     private final Api api;
@@ -240,7 +243,9 @@ final class VoiceCall {
                 ws.close();
                 return;
             }
-            ws.send(Api.json("type", "start").toString());
+            String voice = prefs.voiceName();
+            voice = voice == null ? "" : voice.trim();
+            ws.send((voice.isEmpty() ? Api.json("type", "start") : Api.json("type", "start", "voice", voice)).toString());
             ws.read(new WebSocket.Listener() {
                 @Override
                 public void text(String message) {

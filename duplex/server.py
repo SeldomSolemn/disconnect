@@ -21,7 +21,7 @@ from .vad import VADS
 from .llm import LLM
 from .session import Session
 from .stack import ModelStarter, ModelUnavailable
-from .tts import TTS, make_tts
+from .tts import TTS, make_tts, pick_voice
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FILLER_DIR = os.path.join(HERE, "fillers")
@@ -77,7 +77,12 @@ async def duplex_ws(request):
         return ws
 
     try:
-        tts = make_tts(start.get("tts", cfg["tts"]), voice=start.get("voice", cfg["voice"]))
+        # the voice the phone picked, if the voices file has it; otherwise the server's (--voice)
+        tts_name = start.get("tts", cfg["tts"])
+        voice = start.get("voice", cfg["voice"])
+        if tts_name == "phonon":
+            voice = pick_voice(voice, cfg["voice"])
+        tts = make_tts(tts_name, voice=voice)
         if "fillers" in start:
             opts["fillers"] = bool(start["fillers"])
         input_name = start.get("input", cfg["input"])
@@ -109,7 +114,7 @@ async def duplex_ws(request):
     if starter is not None:
         try:
             action = await starter.ensure()
-            await warm_preset(request.app, starter, action)
+            await warm_preset(request.app, starter, action, call=True)
         except ModelUnavailable as exc:
             print(f"call refused: {exc}", flush=True)
             await send_json({"type": "error", "message": str(exc)})
@@ -168,14 +173,44 @@ async def preset(request):
     return web.Response(text=(cfg.get("preset_text") or "") + "\n", content_type="text/plain", charset="utf-8")
 
 
-async def warm_preset(app, starter, action):
-    """Preload the voice preset into the model's prompt cache, unless it is already in this llama-server."""
+async def warm_preset(app, starter, action, call=False):
+    """Preload the voice preset into the model's prompt cache, unless it is already in this llama-server.
+
+    For a call (call=True) the preset is preloaded again when llama-server is asleep, even if it was preloaded into
+    this same llama-server before: sleeping unloads the model and with it the prompt cache, and /health still says
+    ok. The preload is a request to the model, so it wakes llama-server and waits until the model is loaded again;
+    "ready" is sent to the phone only after it. Calls that come together take turns here, so the model is woken
+    and the preset preloaded once.
+    """
     cfg = app["cfg"]
-    if not (cfg.get("preset_text") and cfg.get("warm", True)):
+    warming = bool(cfg.get("preset_text") and cfg.get("warm", True))
+    if not warming and not (call and starter is not None):
         return
-    pid = starter.running()[0] if starter is not None else None
-    if starter is not None and action == "already-voice" and pid is not None and starter.warmed_pid == pid:
-        return
+    async with app["warm_lock"]:
+        pid = starter.running()[0] if starter is not None else None
+        asleep = call and starter is not None and await starter.sleeping()
+        if not warming:
+            if asleep:
+                await wake_model(app, starter)
+            return
+        if (starter is not None and action == "already-voice" and pid is not None and starter.warmed_pid == pid
+                and not asleep):
+            return
+        if asleep:
+            print("model: llama-server is asleep; waking it and preloading the preset before the call", flush=True)
+        await _warm_preset(app, starter, pid)
+
+
+async def wake_model(app, starter):
+    """Without a preset to preload: one short request, which wakes a sleeping llama-server."""
+    print("model: llama-server is asleep; waking it before the call", flush=True)
+    res = await app["llm"].warm("Hello.")
+    if not res.get("ok"):
+        print(f"model: waking llama-server failed: {res}", flush=True)
+
+
+async def _warm_preset(app, starter, pid):
+    cfg = app["cfg"]
     t0 = asyncio.get_running_loop().time()
     res = await app["llm"].warm(cfg["preset_text"])
     res["ms"] = round((asyncio.get_running_loop().time() - t0) * 1000)
@@ -215,6 +250,7 @@ async def on_stop(app):
 def build_app(cfg):
     app = web.Application()
     app["cfg"] = cfg
+    app["warm_lock"] = asyncio.Lock()
     app.router.add_get("/duplex", duplex_ws)
     app.router.add_get("/healthz", health)
     app.router.add_get("/preset", preset)
