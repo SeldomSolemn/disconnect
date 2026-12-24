@@ -71,13 +71,98 @@ def split_ready(buf, first):
     return None, buf
 
 
+EMOJI = re.compile(
+    "[\U0001F000-\U0001FAFF\U00002600-\U000027BF\U0001F1E6-\U0001F1FF\U00002B00-\U00002BFF\uFE0F\u200D]")
+
+
 def speakable(text):
-    """Drop markdown marks that should not be read aloud."""
-    text = re.sub(r"[*_#`]+", "", text)
-    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
-    text = re.sub(r"^\s*(?:[-+]|\d+[.)])\s+", "", text, flags=re.M)  # list bullets
+    """Drop markdown and emoji that should not be read aloud. A safety net: the voice preset asks for none."""
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)                    # images
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)                # links: keep the text
+    text = re.sub(r"^\s*(?:```|~~~).*$", "", text, flags=re.M)         # code fences
+    text = re.sub(r"^\s{0,3}#{1,6}\s+", "", text, flags=re.M)           # headings
+    text = re.sub(r"^\s*>\s?", "", text, flags=re.M)                    # quotes
+    text = re.sub(r"^\s*(?:[-*+]|\d+[.)])\s+", "", text, flags=re.M)    # list bullets
+    text = re.sub(r"^\s*(?:[-*_]\s*){3,}$", "", text, flags=re.M)       # horizontal rules
+    text = re.sub(r"^\s*\|?[\s:|-]*-{2,}[\s:|-]*\|?\s*$", "", text, flags=re.M)  # table separator rows
+    text = text.replace("|", ", ")                                      # table cells
+    text = re.sub(r"[*_#`~]+", "", text)
+    text = EMOJI.sub("", text)
     text = re.sub(r"\s*\n+\s*", " ", text)
-    return text.strip()
+    text = re.sub(r"\s{2,}", " ", text)
+    text = re.sub(r"\s+,", ",", text)
+    return text.strip(" ,")
+
+class Generation:
+    """One request to the reply model. Pieces are kept in order, so a request started on a partial transcript
+    can be picked up later by the reply, or dropped without anything having been spoken."""
+
+    def __init__(self, llm, messages, text):
+        self.llm = llm
+        self.messages = messages
+        self.text = text            # the user text this request was sent with
+        self.pieces = []
+        self.changed = asyncio.Condition()
+        self.done = False
+        self.error = None
+        self.first_answer_at = None
+        self.first_reason_at = None
+        self.stats = {}
+        self.started_at = None
+        self.task = None
+
+    def start(self):
+        self.started_at = asyncio.get_running_loop().time()
+        self.task = asyncio.create_task(self._run())
+        return self
+
+    def on_first(self):
+        self.first_answer_at = asyncio.get_running_loop().time()
+
+    def on_reason(self):
+        if self.first_reason_at is None:
+            self.first_reason_at = asyncio.get_running_loop().time()
+
+    async def _run(self):
+        try:
+            async for piece in self.llm.stream(self.messages, self.on_first, self.on_reason, self.stats):
+                self.pieces.append(piece)
+                async with self.changed:
+                    self.changed.notify_all()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.error = exc
+        finally:
+            self.done = True
+            async with self.changed:
+                self.changed.notify_all()
+
+    async def cancel(self):
+        """Stop the request. Closing the HTTP stream makes llama-server stop the slot."""
+        if self.task and not self.task.done():
+            self.task.cancel()
+            try:
+                await self.task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+    async def stream(self):
+        i = 0
+        while True:
+            async with self.changed:
+                await self.changed.wait_for(lambda: len(self.pieces) > i or self.done)
+            while i < len(self.pieces):
+                yield self.pieces[i]
+                i += 1
+            if self.done:
+                if self.error:
+                    raise self.error
+                return
+
+
+def words(text):
+    return normalize(text).split()
 
 
 class Session:
@@ -91,6 +176,12 @@ class Session:
         self.fillers_on = bool(self.opts.get("fillers", False))
         self.history = []
         self.system = None
+        self.spec_on = bool(self.opts.get("speculate", True))
+        self.spec_stable_s = float(self.opts.get("spec_stable_ms", 300)) / 1000.0
+        self.spec = None            # Generation started on a partial transcript, not yet claimed by a turn
+        self.spec_timer = None
+        self.utt_specs = 0
+        self.spec_stats = {"started": 0, "kept": 0, "restarted": 0, "dropped": 0}
         self.turn = 0
         self.reply_task = None
         self.reply_active = False
@@ -114,11 +205,13 @@ class Session:
         await self.input.start()
         await self.send_json({"type": "ready", "input": self.input.name, "input_rate": self.input.rate,
                               "tts": self.tts.name, "output_rate": self.tts.rate, "format": "pcm_s16le",
-                              "voice": getattr(self.tts, "voice", None), "fillers": self.fillers_on})
+                              "voice": getattr(self.tts, "voice", None), "fillers": self.fillers_on,
+                              "speculate": self.spec_on, "preset": self.opts.get("preset_name")})
 
     async def close(self):
         self.closed = True
         await self.cancel_reply("closed")
+        await self.drop_spec("closed")
         if self.event_worker:
             self.event_worker.cancel()
         await self.input.close()
@@ -142,6 +235,7 @@ class Session:
             await self.cancel_reply("client")
         elif kind == "reset":
             await self.cancel_reply("reset")
+            await self.drop_spec("reset")
             self.history.clear()
             await self.send_json({"type": "reset"})
 
@@ -173,6 +267,7 @@ class Session:
             return
         kind = ev["type"]
         if kind == "speech_started":
+            self.utt_specs = 0
             self.candidate = {"item": ev["item"], "during_reply": self.busy(), "start_ms": ev.get("audio_ms"),
                               "text": "", "decided": False, "stopped_ms": None}
             await self.send_json({"type": "speech_started", "during_reply": self.candidate["during_reply"]})
@@ -180,6 +275,7 @@ class Session:
             if self.candidate is not None:
                 self.candidate["text"] = ev["text"]
             await self.send_json({"type": "transcript", "text": ev["text"], "final": False})
+            await self.consider_spec(ev["text"])
             # a real interruption is cut off as soon as the words show it is not a backchannel
             c = self.candidate
             if c and c["during_reply"] and not c["decided"] and normalize(ev["text"]):
@@ -212,6 +308,7 @@ class Session:
         text = ev["text"]
         c = self.candidate
         self.candidate = None
+        self.cancel_spec_timer()
         marks = dict(self.marks)
         marks["final_at"] = self.loop.time()
         timing = self._input_timing(marks, ev)
@@ -222,17 +319,22 @@ class Session:
                 # already interrupted on the partial; this is the new request if it says more
                 if text and not is_backchannel(text, ev.get("speech_ms", 0)):
                     await self.user_turn(text, marks=marks)
+                else:
+                    await self.drop_spec("backchannel")
                 return
             if is_backchannel(text, ev.get("speech_ms", 0)):
                 await self.send_json({"type": "backchannel", "text": text, "speech_ms": ev.get("speech_ms", 0)})
+                await self.drop_spec("backchannel")
                 return
             if not text:
+                await self.drop_spec("empty_final")
                 return
             await self.barge_in(text, "final")
             await self.user_turn(text, marks=marks)
             return
 
         if not text:
+            await self.drop_spec("empty_final")
             return
         if self.reply_active:
             await self.cancel_reply("new_turn")
@@ -253,6 +355,63 @@ class Session:
     async def barge_in(self, text, how):
         await self.cancel_reply("barge_in")
         await self.send_json({"type": "interrupted", "by": how, "text": text})
+
+    # ---- speculation: start the model on a stable partial transcript while the user is still talking ------
+
+    def cancel_spec_timer(self):
+        if self.spec_timer and not self.spec_timer.done():
+            self.spec_timer.cancel()
+        self.spec_timer = None
+
+    async def drop_spec(self, why):
+        spec = self.spec
+        self.spec = None
+        if spec is not None:
+            await spec.cancel()
+            self.spec_stats["dropped"] += 1
+            await self.send_json({"type": "speculate", "state": "dropped", "why": why, "text": spec.text})
+
+    async def consider_spec(self, partial):
+        """Called on every partial. A partial is stable when it has not changed for spec_stable_ms."""
+        if not self.spec_on or self.closed:
+            return
+        c = self.candidate
+        if c is None or c["during_reply"] or self.busy():
+            return
+        if self.spec is not None and words(partial) != words(self.spec.text):
+            # the partial moved on: what was started no longer matches, so stop it before it takes the slot
+            await self.drop_spec("partial_changed")
+        self.cancel_spec_timer()
+        if len(words(partial)) < 2 or self.utt_specs >= 3:
+            return
+        self.spec_timer = asyncio.create_task(self._spec_after(partial))
+
+    async def _spec_after(self, partial):
+        try:
+            await asyncio.sleep(self.spec_stable_s)
+        except asyncio.CancelledError:
+            return
+        c = self.candidate
+        if c is None or c["during_reply"] or self.busy() or self.spec is not None:
+            return
+        if words(c["text"]) != words(partial):
+            return
+        self.utt_specs += 1
+        self.spec_stats["started"] += 1
+        msgs = self.messages() + [{"role": "user", "content": partial.strip()}]
+        self.spec = Generation(self.llm, msgs, partial.strip()).start()
+        await self.send_json({"type": "speculate", "state": "started", "text": partial.strip()})
+
+    def spec_matches(self, final):
+        """Keep the speculative work only if the final transcript says the same words as the partial.
+
+        If the final adds words, the partial was cut off mid-sentence, and an answer or reasoning made for the
+        shorter text can be wrong, so that case restarts on the final text (the prompt cache still helps).
+        """
+        if self.spec is None:
+            return False
+        a = words(self.spec.text)
+        return len(a) >= 2 and a == words(final)
 
     # ---- replies ---------------------------------------------------------------------------------------
 
@@ -277,9 +436,24 @@ class Session:
     async def user_turn(self, text, source="voice", marks=None):
         if self.reply_task and not self.reply_task.done():
             await self.cancel_reply("new_turn")
+        gen = None
+        spec_info = {"spec": "none"}
+        if self.spec is not None:
+            if source == "voice" and self.spec_matches(text):
+                gen = self.spec
+                self.spec = None
+                self.spec_stats["kept"] += 1
+                spec_info = {"spec": "kept", "spec_text": gen.text}
+            else:
+                self.spec_stats["restarted"] += 1
+                spec_info = {"spec": "restarted", "spec_text": self.spec.text}
+                await self.drop_spec("final_differs")
+                self.spec_stats["dropped"] -= 1   # counted as restarted, not dropped
+        marks = dict(marks or {})
+        marks["spec"] = spec_info
         self.turn += 1
         self.history.append({"role": "user", "content": text})
-        self.reply_task = asyncio.create_task(self.reply(self.turn, marks or {}))
+        self.reply_task = asyncio.create_task(self.reply(self.turn, marks, gen))
 
     def messages(self):
         msgs = []
@@ -287,29 +461,30 @@ class Session:
             msgs.append({"role": "system", "content": self.system})
         return msgs + self.history[-20:]
 
-    async def reply(self, turn, marks):
+    async def reply(self, turn, marks, gen=None):
         self.reply_active = True
         self.sent_audio_s = 0.0
         self.play_started = None
         spoken = []
         sentences = asyncio.Queue()
         t0 = self.loop.time()
-        timing = {}
-
-        def on_first():
-            timing["llm_first_token_ms"] = round((self.loop.time() - t0) * 1000)
-            if "final_at" in marks:
-                timing["final_to_first_token_ms"] = round((self.loop.time() - marks["final_at"]) * 1000)
+        timing = dict(marks.get("spec") or {})
+        final_at = marks.get("final_at", t0)
+        if gen is None:
+            gen = Generation(self.llm, self.messages(), self.history[-1]["content"] if self.history else "").start()
+        self.gen = gen
+        if gen.started_at is not None:
+            timing["request_started_before_final_ms"] = round((final_at - gen.started_at) * 1000)
 
         synth_task = asyncio.create_task(self.speak_queue(sentences, turn, t0, marks, timing))
         filler_task = None
         if self.fillers_on and self.fillers:
-            filler_task = asyncio.create_task(self.maybe_filler(turn, timing))
+            filler_task = asyncio.create_task(self.maybe_filler(turn, timing, gen, final_at))
         full = ""
         try:
             buf = ""
             first = True
-            async for piece in self.llm.stream(self.messages(), on_first):
+            async for piece in gen.stream():
                 full += piece
                 buf += piece
                 await self.send_json({"type": "reply_delta", "text": piece, "turn": turn})
@@ -325,6 +500,16 @@ class Session:
                 sentences.put_nowait(tail)
             sentences.put_nowait(None)
             await synth_task
+            if gen.first_answer_at is not None:
+                timing["llm_first_token_ms"] = round((gen.first_answer_at - t0) * 1000)
+                timing["final_to_first_token_ms"] = round((gen.first_answer_at - final_at) * 1000)
+            if gen.first_reason_at is not None:
+                timing["final_to_first_reasoning_ms"] = round((gen.first_reason_at - final_at) * 1000)
+            if gen.stats.get("finish_reason"):
+                timing["finish_reason"] = gen.stats["finish_reason"]
+            usage = gen.stats.get("usage") or {}
+            if usage:
+                timing["completion_tokens"] = usage.get("completion_tokens")
             self.history.append({"role": "assistant", "content": full.strip()})
             await self.send_json({"type": "reply_done", "turn": turn, "text": full.strip(), "timing": timing})
         except asyncio.CancelledError:
@@ -337,6 +522,7 @@ class Session:
             log.exception("reply failed")
             await self.send_json({"type": "error", "message": f"reply failed: {exc}"})
         finally:
+            await gen.cancel()
             for t in (synth_task, filler_task):
                 if t and not t.done():
                     t.cancel()
@@ -385,11 +571,15 @@ class Session:
         for i in range(0, len(pcm), step):
             await self.send_audio(pcm[i:i + step])
 
-    async def maybe_filler(self, turn, timing):
-        delay = float(self.opts.get("filler_after_ms", 600)) / 1000.0
-        await asyncio.sleep(delay)
-        if "first_audio" in timing or not self.reply_active:
+    async def maybe_filler(self, turn, timing, gen, final_at):
+        """Play a filler only if the model has not produced an answer token filler_after_ms after the final transcript."""
+        delay = float(self.opts.get("filler_after_ms", 1000)) / 1000.0
+        wait = final_at + delay - self.loop.time()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        if gen.first_answer_at is not None or "first_audio" in timing or not self.reply_active or gen.done:
             return
+        timing["filler"] = True
         names = sorted(self.fillers)
         pcm = self.fillers[names[turn % len(names)]]
         async with self.out_lock:

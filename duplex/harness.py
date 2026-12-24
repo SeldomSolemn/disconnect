@@ -167,6 +167,16 @@ async def one_turn(url, clip, fillers):
             if c.first_audio_at:
                 res["eos_to_first_audio_byte_ms"] = round((c.first_audio_at - t_eos) * 1000)
             res["clip_end_to_eos_ms"] = round((t_clip_end - t_eos) * 1000)
+            res["partials"] = [e.get("text") for e in c.events if e["type"] == "transcript" and not e.get("final")]
+            res["speculate_events"] = [{k: v for k, v in e.items() if k != "_at"} for e in c.events if e["type"] == "speculate"]
+            res["filler_played"] = filler is not None
+            if done and isinstance(done.get("timing"), dict):
+                t = done["timing"]
+                for k in ("spec", "spec_text", "request_started_before_final_ms", "finish_reason",
+                          "completion_tokens", "final_to_first_reasoning_ms"):
+                    if k in t:
+                        res[k] = t[k]
+            res["empty_reply"] = not (done and (done.get("text") or "").strip())
             c.reader.cancel()
             return res
 
@@ -188,7 +198,13 @@ async def latency(args):
             print(json.dumps(r), flush=True)
     print()
     print(f"fillers {'on' if args.fillers else 'off'}")
-    print(f"turns={len(results)} failed={sum(1 for r in results if r['error'])}")
+    print(f"turns={len(results)} failed={sum(1 for r in results if r['error'])} "
+          f"empty_replies={sum(1 for r in results if r.get('empty_reply'))} "
+          f"fillers_played={sum(1 for r in results if r.get('filler_played'))}")
+    specs = {}
+    for r in results:
+        specs[r.get("spec", "none")] = specs.get(r.get("spec", "none"), 0) + 1
+    print(f"speculation {specs}")
     for key in ("eos_to_final_ms", "final_to_first_token_ms", "eos_to_first_token_ms",
                 "final_to_first_audio_ms", "eos_to_first_audio_ms",
                 "eos_to_first_audio_byte_ms", "eos_to_first_filler_ms"):
