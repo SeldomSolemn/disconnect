@@ -47,6 +47,7 @@ final class VoiceCall {
 
     private volatile WebSocket socket;
     private volatile boolean over;
+    private volatile Thread sender; // waits for the microphone's sound; woken when the call ends
     private final ArrayBlockingQueue<byte[]> unsent = new ArrayBlockingQueue<>(UNSENT_MOST);
     private boolean muted, held;
     private String problem, advice;
@@ -176,6 +177,8 @@ final class VoiceCall {
         audio.close();
         WebSocket ws = socket;
         unsent.clear();
+        Thread sending = sender;
+        if (sending != null) sending.interrupt(); // else it waits for sound that the stopped microphone no longer gives
         if (ws != null) new Thread(ws::close, "call-goodbye").start();
     }
 
@@ -268,7 +271,10 @@ final class VoiceCall {
     private void send() {
         WebSocket ws = socket;
         try {
-            while (!over) ws.send(unsent.take());
+            while (!over) {
+                byte[] pcm = unsent.take();
+                if (!over) ws.send(pcm);
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (IOException e) {
@@ -371,7 +377,9 @@ final class VoiceCall {
         preset = name == null ? "" : name;
         writes = !"ear".equals(e.optString("input"));
         turns.ready();
-        new Thread(this::send, "call-sending").start();
+        Thread sending = new Thread(this::send, "call-sending");
+        sender = sending;
+        sending.start();
     }
 
     private void sound(byte[] pcm) {
