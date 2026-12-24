@@ -91,6 +91,7 @@ final class Voice {
     private int from;
     private int saying; // goes up with every interruption: a speaker of an earlier number stops
     private boolean talking, paused;
+    private boolean previewing; // what is being said is a sample of a voice from the voice sheet, not an answer
     private Player player;
     private volatile String loadedEar = "", loadedMouth = "";
     private AudioFocusRequest focus;
@@ -580,9 +581,98 @@ final class Voice {
         changed();
     }
 
+    // ---- a sample of a voice -------------------------------------------------------------------------
+    /** What a sample of the voice {@code name} says. */
+    static String previewText(String name) {
+        return "Hi, this is " + ("default".equals(name) ? "the default voice" : name) + ". Ready when you are.";
+    }
+
+    /**
+     * Says a short sample in the voice {@code name}, on the phone: when that voice is picked in the voice sheet.
+     * A sample or an answer that is being said stops first. The sample ends without listening again, also with
+     * hands-free on. Nothing is said, and nothing is shown, when the voice cannot speak now: its files are not on
+     * the phone, the microphone is open, or what it heard is being written down. Main thread.
+     */
+    void preview(String name) {
+        if (listener == null || name == null || !haveFiles || !possible() || state != IDLE) return;
+        final int mine;
+        synchronized (lock) {
+            if (talking) stopSpeaker();
+            talking = true;
+            previewing = true;
+            paused = false;
+            mine = saying;
+        }
+        focus(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK);
+        mouth.execute(() -> previewSpeak(mine, name));
+        changed();
+    }
+
+    /** A sample of a voice stops; an answer that is being read goes on. Main thread. */
+    void stopPreview() {
+        boolean was = false;
+        synchronized (lock) {
+            if (previewing && talking) {
+                stopSpeaker();
+                was = true;
+            }
+            previewing = false;
+        }
+        if (was) {
+            unfocus();
+            changed();
+        }
+    }
+
+    /** The sample of the voice {@code name}, in number {@code mine}. On the mouth's thread. */
+    private void previewSpeak(int mine, String name) {
+        Player out = null;
+        try {
+            String problem = loadMouth();
+            synchronized (lock) {
+                if (saying != mine) return;
+            }
+            if (problem != null) return; // the files are not there or did not load: nothing is said
+            out = new Player(mine, Math.max(8000, LocalVoice.info().optInt("sample_rate", 24000)));
+            synchronized (lock) {
+                if (saying != mine) return;
+                player = out;
+            }
+            out.thread.start();
+            JSONObject result = LocalVoice.speak(previewText(name), name, out::add);
+            if ("done".equals(result.optString("finish"))) out.end();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (RuntimeException e) {
+            // the phone gave no way to play sound: a sample that cannot be heard is left out, not reported
+        } finally {
+            if (out != null) out.close();
+            boolean mineStill;
+            synchronized (lock) {
+                if (player == out) player = null;
+                mineStill = saying == mine;
+                if (mineStill) {
+                    talking = false;
+                    previewing = false;
+                }
+            }
+            if (mineStill) main.post(() -> previewed(mine));
+        }
+    }
+
+    /** On the main thread: the sample number {@code mine} has ended by itself. The microphone stays closed. */
+    private void previewed(int mine) {
+        synchronized (lock) {
+            if (saying != mine || talking) return;
+        }
+        unfocus();
+        changed();
+    }
+
     /** With `lock` held: the speaker at work stops at once, and a later one may start. */
     private void stopSpeaker() {
         saying++;
+        previewing = false;
         talking = false;
         Player p = player;
         if (p != null) p.silence();

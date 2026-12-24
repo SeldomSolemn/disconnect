@@ -37,6 +37,7 @@ final class VoiceSheet {
         a.voiceSheet = paint;
         dialog.setOnDismissListener(d -> {
             if (a.voiceSheet == paint) a.voiceSheet = null;
+            voice.stopPreview(); // a sample of a voice that is still being said ends with the sheet
         });
         paint.run();
         voice.files.store.refresh(null); // what the server offers now; the sheet repaints when it has answered
@@ -121,6 +122,7 @@ final class VoiceSheet {
                 for (String name : voices) menu.pick(name, null, name.equals(active), () -> {
                     a.prefs.setVoiceName(name);
                     a.voiceChanged();
+                    voice.preview(name); // a sample of it, said on the phone
                 });
                 menu.show(who[0], true);
             });
