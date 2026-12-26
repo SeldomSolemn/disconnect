@@ -11,6 +11,7 @@ Events (times are on the stage's own audio clock, in ms of audio fed so far):
     {"type": "speech_started", "audio_ms": int, "item": str}
     {"type": "speech_stopped", "audio_ms": int, "item": str}
     {"type": "speech_long", "speech_ms": int, "item": str}     # optional: the speech has gone on for the barge-in time
+    {"type": "speech_interrupt", "item": str, "score": float}  # optional: the turn model hears the speech take the floor
     {"type": "speech_resumed", "audio_ms": int, "item": str, "stop": int}   # optional: the item's speech goes on
     {"type": "sealed", "item": str, "audio_stream": str}       # optional: the item can no longer go on
     {"type": "partial", "text": str, "item": str}              # text agreed so far, may be empty
@@ -186,9 +187,16 @@ class Endpointer:
             acts.append(("push", self.item, bytes(self.out[:self.chunk_bytes])))
             del self.out[:self.chunk_bytes]
 
+    def _may_stop(self, silence_ms):
+        """Asked once the silence has lasted min_silence_ms: may the utterance stop now? (duplex/turn.py asks more.)"""
+        return True
+
+    def _barge_ms(self):
+        return self.barge_interrupt_ms
+
     def _long(self, acts):
         speech_ms = self.t_ms - self.start_ms
-        if not self.long_sent and speech_ms >= self.barge_interrupt_ms:
+        if not self.long_sent and speech_ms >= self._barge_ms():
             self.long_sent = True
             acts.append(("event", {"type": "speech_long", "item": self.item, "speech_ms": round(speech_ms)}))
 
@@ -231,7 +239,7 @@ class Endpointer:
             if self.silence_from is None:
                 self.last_voiced_ms = t
                 self._long(acts)
-            elif t - self.silence_from >= self.min_silence_ms:
+            elif t - self.silence_from >= self.min_silence_ms and self._may_stop(t - self.silence_from):
                 speech_ms = round(max(0.0, self.last_voiced_ms - self.start_ms))
                 tail = bytes(self.out)
                 self.out.clear()
@@ -290,7 +298,7 @@ class EarInput:
 
     def __init__(self, on_event, llm_url="http://127.0.0.1:8081", vad="silero", chunk_ms=320, pre_roll_ms=320,
                  min_silence_ms=None, min_speech_ms=None, hold_ms=None, threshold=None, rms_threshold=350,
-                 barge_interrupt_ms=1100, vad_model=None, **_):
+                 barge_interrupt_ms=1100, vad_model=None, turn=None, turn_cfg=None, **_):
         from .vad import make_vad
         self.on_event = on_event
         self.llm_url = llm_url.rstrip("/")
@@ -301,13 +309,20 @@ class EarInput:
             self.vad = make_vad(vad, threshold=0.5 if threshold is None else threshold, model=vad_model)
         d = self.DEFAULTS.get(vad, self.DEFAULTS["silero"])
         pick = lambda v, key: d[key] if v is None else v          # noqa: E731
-        self.ep = Endpointer(
+        self.playing = lambda: False      # set by the session: is the reply being played
+        make_ep, turn_kw = Endpointer, {}
+        if turn is not None:
+            # the turn model (duplex/turn.py): asked when the caller has finished and whether speech interrupts
+            from .turn import TurnEndpointer
+            make_ep = TurnEndpointer
+            turn_kw = {"stream": turn.stream(), "cfg": turn_cfg, "playing": lambda: self.playing()}
+        self.ep = make_ep(
             self.vad.frame_ms, self.vad.on, self.vad.off,
             min_speech_ms=pick(min_speech_ms, "min_speech_ms"), min_silence_ms=pick(min_silence_ms, "min_silence_ms"),
             hold_ms=pick(hold_ms, "hold_ms"), resume_ms=d["resume_ms"],
             pre_roll_bytes=((self.rate * 2 * pre_roll_ms) // 1000) & ~1,
             chunk_bytes=max(self.vad.frame_bytes, ((self.rate * 2 * chunk_ms) // 1000) & ~1),
-            barge_interrupt_ms=barge_interrupt_ms)
+            barge_interrupt_ms=barge_interrupt_ms, **turn_kw)
         self.fed_bytes = 0
         self._http = None
         self._work_q = asyncio.Queue()
@@ -317,7 +332,8 @@ class EarInput:
         ep = self.ep
         return {"vad": self.vad.name, "frame_ms": self.vad.frame_ms, "threshold": self.vad.on,
                 "min_speech_ms": ep.min_speech_ms, "min_silence_ms": ep.min_silence_ms, "hold_ms": ep.hold_ms,
-                "barge_interrupt_ms": ep.barge_interrupt_ms}
+                "barge_interrupt_ms": ep.barge_interrupt_ms,
+                "turn": ep.cfg.describe() if hasattr(ep, "cfg") else None}
 
     async def start(self):
         self._http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120))

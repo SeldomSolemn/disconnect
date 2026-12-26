@@ -210,6 +210,9 @@ class Session:
         self.marks = {}
         self.loop = asyncio.get_running_loop()
         self.input = input_factory(self.on_input)
+        if hasattr(self.input, "playing"):
+            # the turn model of the ear input is told when the reply is being played
+            self.input.playing = lambda: self.loop.time() < self.playing_until
         self.out_lock = asyncio.Lock()
         self.closed = False
         self.events = asyncio.Queue()
@@ -320,6 +323,12 @@ class Session:
             if c and c["during_reply"] and not c["decided"]:
                 c["decided"] = True
                 await self.barge_in("(speech)", "duration")
+        elif kind == "speech_interrupt":
+            # the turn model hears this speech take the floor: no need to wait for the barge-in time
+            c = self.candidate
+            if c and c["during_reply"] and not c["decided"]:
+                c["decided"] = True
+                await self.barge_in("(speech)", "turn_model")
         elif kind == "speech_resumed":
             await self.on_resumed(ev)
         elif kind == "sealed":

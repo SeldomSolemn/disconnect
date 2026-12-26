@@ -35,3 +35,7 @@ __pycache__/
 *.orig
 *.swp
 .DS_Store
+
+# the turn model's weights (21 MB): python3 -m duplex turn fetch gets the file
+/duplex/models/turn-1-mini-v2.safetensors
+/duplex/models/*.part

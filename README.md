@@ -502,7 +502,10 @@ search is tested against a stand-in search service inside the tests and MCP agai
 download in parts with a small made-up file, and the question from the phone's model against the stand-in.
 `tests/test_voice.py` tries the `final` event with and without tools (nothing that is taken back comes after
 it), the note on a spoken message, and the list of voice files. `tests/test_sandbox.py` tries the box for running
-code directly (skipped where bubblewrap is missing).
+code directly (skipped where bubblewrap is missing). `tests/test_duplex_turn.py` tries the turn model of
+the voice mode's ear input: its rules with made-up scores, and, where the model's weights file is there (`python3 -m
+duplex turn fetch`; skipped without it), the NumPy model against scores of the model's own code and the rules on the
+speech clips in `tests/fixtures/turn/`.
 
 ## Layout
 
@@ -522,3 +525,6 @@ code directly (skipped where bubblewrap is missing).
 
 MIT, see `LICENSE`. The place list in `qwenchat/data/cities.tsv` is derived from GeoNames (https://www.geonames.org/),
 licensed CC BY 4.0. The Android app bundles commonmark-java (BSD 2-Clause, `android/libs/commonmark.LICENSE`).
+The voice mode's server (`duplex/`) uses Silero VAD (MIT) and, when its weights file has been fetched, turn-1-mini by
+p99lab (Apache-2.0, https://huggingface.co/p99lab/turn-1-mini); `duplex/models/README.md` has the files, the licences,
+the notice and what was measured.
