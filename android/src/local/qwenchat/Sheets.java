@@ -211,6 +211,7 @@ final class Sheets {
             case "everyday": return "72k context";
             case "desk": return "142k context, slower on code";
             case "full": return "128k context";
+            case "256k": return "256k context";
             default: return "";
         }
     }
