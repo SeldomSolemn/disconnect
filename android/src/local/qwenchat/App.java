@@ -10,6 +10,8 @@ public final class App extends Application {
     Api api;
     /** The model that runs on the phone itself, its files, and the chats kept on the phone. */
     Phone phone;
+    /** The phone's copy of your memory (the core block, the facts in use), for the model on the phone. */
+    MemoryStore memory;
     /** The microphone and the voice that reads answers aloud, both on the phone itself. */
     Voice voice;
     /** Files picked for the next message. Kept here so they survive the screen being rebuilt. */
@@ -20,6 +22,7 @@ public final class App extends Application {
         super.onCreate();
         prefs = new Prefs(this);
         api = new Api(prefs);
+        memory = new MemoryStore(this);
         phone = new Phone(this);
         voice = new Voice(this);
     }

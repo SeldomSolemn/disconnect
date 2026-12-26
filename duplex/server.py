@@ -18,6 +18,7 @@ import wave
 
 from aiohttp import WSMsgType, web
 
+from . import memory
 from .inputs import INPUTS, make_input
 from .vad import VADS
 from .llm import LLM
@@ -149,12 +150,13 @@ async def duplex_ws(request):
         await send_json({"type": "error", "message": f"the input stage could not be made: {exc}"})
         await ws.close()
         return ws
-    if isinstance(start.get("system"), str) and start["system"].strip():
-        session.system = start["system"]  # the client's own prompt replaces the preset for this session
-    elif cfg.get("preset_text"):
-        session.system = cfg["preset_text"]  # the visible preset (presets/voice.md), shown on /preset and /healthz
+    # the visible preset (presets/voice.md), or the client's own prompt in its place for this session, and after
+    # it the user's core memory block (memory.py); /preset and /healthz show the text
+    session.system, remembered = memory.system_text(cfg, start)
     try:
         await session.start()
+        if remembered["core"]:
+            await send_json({"type": "memory", **remembered})
         if pending_audio:
             await session.feed(pending_audio)
         async for msg in ws:
@@ -181,6 +183,7 @@ async def health(request):
                               "speculate": cfg["session"].get("speculate"),
                               "preset": {"name": cfg.get("preset_name"), "path": cfg.get("preset_path"),
                                          "text": cfg.get("preset_text"), "warm": cfg.get("warm_result")},
+                              "memory": memory.system_text(cfg)[1], "system": memory.system_text(cfg)[0],
                               "auto_model": ({"enabled": True, "last": request.app["stack"].last}
                                              if request.app.get("stack") else {"enabled": False})})
 
@@ -189,8 +192,10 @@ async def preset(request):
     cfg = request.app["cfg"]
     if request.query.get("format") == "json":
         return web.json_response({"name": cfg.get("preset_name"), "path": cfg.get("preset_path"),
-                                  "text": cfg.get("preset_text")})
-    return web.Response(text=(cfg.get("preset_text") or "") + "\n", content_type="text/plain", charset="utf-8")
+                                  "text": cfg.get("preset_text"), "memory": memory.system_text(cfg)[1],
+                                  "system": memory.system_text(cfg)[0]})
+    # the whole system prompt of a call: the preset, then the user's core memory block when there is one
+    return web.Response(text=(memory.system_text(cfg)[0] or "") + "\n", content_type="text/plain", charset="utf-8")
 
 
 async def needs_warming(app, starter):
@@ -206,9 +211,10 @@ async def needs_warming(app, starter):
     asleep = await starter.sleeping()
     if asleep:
         return True
-    if not (cfg.get("preset_text") and cfg.get("warm", True)):
+    text = memory.system_text(cfg)[0]
+    if not (text and cfg.get("warm", True)):
         return False
-    return not (pid is not None and starter.warmed_pid == pid)
+    return not (pid is not None and starter.warmed_pid == pid and cfg.get("warmed_text") == text)
 
 
 async def warm_preset(app, starter, action, call=False):
@@ -221,7 +227,8 @@ async def warm_preset(app, starter, action, call=False):
     and the preset preloaded once.
     """
     cfg = app["cfg"]
-    warming = bool(cfg.get("preset_text") and cfg.get("warm", True))
+    text = memory.system_text(cfg)[0]  # the preset with the core memory block: preloaded again when either changed
+    warming = bool(text and cfg.get("warm", True))
     if not warming and not (call and starter is not None):
         return
     async with app["warm_lock"]:
@@ -232,11 +239,11 @@ async def warm_preset(app, starter, action, call=False):
                 await wake_model(app, starter)
             return
         if (starter is not None and action == "already-voice" and pid is not None and starter.warmed_pid == pid
-                and not asleep):
+                and cfg.get("warmed_text") == text and not asleep):
             return
         if asleep:
             print("model: llama-server is asleep; waking it and preloading the preset before the call", flush=True)
-        await _warm_preset(app, starter, pid)
+        await _warm_preset(app, starter, pid, text)
 
 
 async def wake_model(app, starter):
@@ -247,10 +254,11 @@ async def wake_model(app, starter):
         print(f"model: waking llama-server failed: {res}", flush=True)
 
 
-async def _warm_preset(app, starter, pid):
+async def _warm_preset(app, starter, pid, text):
     cfg = app["cfg"]
     t0 = asyncio.get_running_loop().time()
-    res = await app["llm"].warm(cfg["preset_text"])
+    res = await app["llm"].warm(text)
+    cfg["warmed_text"] = text if res.get("ok") else None
     res["ms"] = round((asyncio.get_running_loop().time() - t0) * 1000)
     cfg["warm_result"] = res
     if starter is not None:
@@ -275,7 +283,7 @@ async def on_start(app):
     # at the server's start the preset is preloaded only if the model is already up; otherwise the first call does it
     if starter is None or await starter.health() == "ready":
         await warm_preset(app, starter, "already-voice")
-    elif cfg.get("preset_text") and cfg.get("warm", True):
+    elif memory.system_text(cfg)[0] and cfg.get("warm", True):
         cfg["warm_result"] = {"ok": False, "error": "the model is not up; the preset is preloaded when a call starts it"}
         print(f"preset {cfg.get('preset_name')}: warm {cfg['warm_result']}", flush=True)
 
@@ -338,6 +346,10 @@ def main(argv=None):
     s.add_argument("--gateway-db", default=None,
                    help="the qwen-chat gateway's database, read to see whether it is writing a reply "
                         "(default ~/.local/share/qwen-chat/chat.db)")
+    s.add_argument("--memory-db", default=None,
+                   help="the gateway's memory database; the user's core memory block in it is put after the preset "
+                        "(default ~/.local/share/qwen-chat/memory.db)")
+    s.add_argument("--no-memory", action="store_true", help="do not give calls the user's core memory block")
     s.add_argument("--fillers", action="store_true", help="play a canned filler if the reply audio is late")
     s.add_argument("--filler-after-ms", type=int, default=1000,
                    help="play a filler if no answer token has come this long after the final transcript")
@@ -387,6 +399,7 @@ def main(argv=None):
         cfg["launcher"] = args.launcher
         cfg["model_timeout"] = args.model_timeout
         cfg["gateway_db"] = args.gateway_db or GATEWAY_DB
+        cfg["memory_db"] = None if args.no_memory else args.memory_db or memory.MEMORY_DB
         cfg["ear"] = {"vad": args.ear_vad}
         for key, value in (("min_silence_ms", args.ear_min_silence_ms), ("hold_ms", args.ear_hold_ms),
                            ("barge_interrupt_ms", args.ear_barge_ms)):

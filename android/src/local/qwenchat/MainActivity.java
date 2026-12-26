@@ -2392,6 +2392,7 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
             if (!alive()) return;
             autoCompact = values == null || values.optBoolean("compact", true);
             if (values != null) app.phone.rememberInstructions(values.optString("system_prompt")); // they hold with no connection too
+            app.phone.syncMemory(); // and so does your memory: the phone's copy is brought up to date
             JSONObject web = me.optJSONObject("web_search");
             webAvailable = web != null && web.optBoolean("available");
             webService = web == null ? "" : web.optString("service");

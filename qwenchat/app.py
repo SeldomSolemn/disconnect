@@ -18,6 +18,8 @@ from .auth import Auth
 from .db import TOOL_MODES, WEB_MODES, Store
 from . import context as context_mod
 from .gen import Generations, Upstream, calls_view
+from .memory import Memory
+from .memory_worker import Extractor
 from .model import Model
 from .phone import PhoneModels
 from .voice import VoiceFiles
@@ -72,8 +74,15 @@ class App:
         self.voice = VoiceFiles(cfg)
         self.gens.model_gate = self.model.gate
         self.gens.model_effort = self.model.effort
+        # the user's memory (memory.py), and the worker that proposes facts while the model is idle
+        self.memory = Memory(cfg)
+        self.gens.memory = self.memory
+        self.memory_worker = Extractor(self)
+        self.gens.on_start = self.memory_worker.interrupt
+        self.memory_worker.start()
 
     def close(self):
+        self.memory_worker.close()
         self.gens.stop_all()
         self.tools.close()
 
@@ -275,6 +284,8 @@ class Handler(BaseHTTPRequestHandler):
             # and of a web search the terms and the sources, not the text the model was given
             # (and of other tool calls the request and the start of what came back)
             message["searches"] = calls_view(message["searches"])
+            # the facts from memory that went with a message of the user's: [{"id", "text"}]
+            message["memory"] = (message.get("memory") or {}).get("facts") or []
         # "compact": whether notes are being written at the user's request, or why that last failed
         # "queue": the messages waiting for the reply in progress to end, in the order they will be sent
         return {"chat": chat, "messages": messages, "live": live, "compact": gens.compact_state(chat["id"]),
@@ -372,6 +383,8 @@ class Handler(BaseHTTPRequestHandler):
                 "tools_default": self._tools_default(),
                 # what the model is told of the phone's position: "place" (nearest town, time zone) or "exact"
                 "location_detail": store.get_setting("location_detail", "place"),
+                # the switches of the user's memory; GET /api/memory has the rest
+                "memory": self.app.memory.store.settings(),
             },
             # whether chats can be given web search, and the service the search terms would go to
             "web_search": {"available": self.app.search.available, "service": self.app.search.service},
@@ -522,6 +535,10 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(body["pinned"], bool):
                 raise HttpError(400, "Bad request.")
             self.app.store.set_pinned(chat_id, body["pinned"])
+        if "memory" in body:  # false: this chat is kept out of memory (no core block, no facts, nothing proposed)
+            if not isinstance(body["memory"], bool):
+                raise HttpError(400, "Bad request.")
+            self.app.store.update_chat(chat_id, memory=int(body["memory"]))
         self._json(200, {"chat": self.app.store.get_chat(chat_id)})
 
     @route("DELETE", "/api/chats/([A-Za-z0-9_-]{6,32})")
@@ -533,6 +550,7 @@ class Handler(BaseHTTPRequestHandler):
             gen.wait_finished(5)  # give the worker a moment to close its message
         self.app.store.delete_chat(chat_id)
         self.app.tools.sandbox.forget(chat_id)
+        self.app.memory.store.forget_chat(chat_id)
         self._json(200, {"ok": True})
 
     @route("POST", "/api/chats/([A-Za-z0-9_-]{6,32})/send")
@@ -723,7 +741,7 @@ class Handler(BaseHTTPRequestHandler):
         chat = self._chat(chat_id)
         app = self.app
         writing = app.gens.get(chat_id) is not None
-        out = context_mod.breakdown(app.store, app.upstream, app.cfg, chat, app.tools, writing)
+        out = context_mod.breakdown(app.store, app.upstream, app.cfg, chat, app.tools, writing, app.memory)
         out["auto_compact"] = app.gens.auto_compact()
         self._json(200, out)
 
@@ -838,6 +856,7 @@ class Handler(BaseHTTPRequestHandler):
         if effort is not None and (not isinstance(effort, str) or not re.fullmatch(r"[a-z]{1,16}", effort)):
             raise HttpError(400, "Bad request.")
         app = self.app
+        app.memory_worker.interrupt()  # the phone's question comes before work done in idle time
         max_tokens = int(app.store.get_setting("max_output_tokens", app.cfg["max_output_tokens"]))
         job = Ask(app.upstream, app.model, prompt.strip(), max_tokens, app.model.effort(effort) if effort else None)
         try:
@@ -909,6 +928,8 @@ class Handler(BaseHTTPRequestHandler):
         for message in new:
             message_id = store.add_message(chat_id, message["role"], message["content"], message["status"],
                                            voice=message.get("voice", False))
+            if message.get("memory"):  # what the phone's copy of memory attached to the message there
+                store.set_message_memory(message_id, message["memory"])
             if message["role"] == "assistant":
                 store.save_message(message_id, message["content"], message["reasoning"], message["status"],
                                    message["error"], message["stats"])
@@ -930,7 +951,8 @@ class Handler(BaseHTTPRequestHandler):
         if row["role"] == "user":
             if not content.strip():
                 raise HttpError(400, "A message of the user's is empty.")
-            return {"role": "user", "content": content, "status": "done", "voice": row.get("voice") is True}
+            return {"role": "user", "content": content, "status": "done", "voice": row.get("voice") is True,
+                    "memory": memory_api.attached(row.get("memory"))}
         reasoning, error, status = row.get("reasoning") or "", row.get("error"), row.get("status") or "done"
         if (not isinstance(reasoning, str) or len(reasoning) > MAX_MESSAGE_CHARS or status not in ("done", "stopped", "error")
                 or not (error is None or isinstance(error, str))):
@@ -969,6 +991,7 @@ class Handler(BaseHTTPRequestHandler):
     def status(self):
         out = self.app.model.status(slots=parse_qs(self.url.query).get("busy") == ["1"])
         out["replies"] = self.app.gens.busy()
+        out["memory_extracting"] = self.app.memory_worker.state()["running"] is not None
         self._json(200, out)
 
     @route("GET", "/api/models")
@@ -1042,5 +1065,7 @@ def serve(cfg):
         app.close()
         server.server_close()
 
+
+from . import memory_api  # noqa: E402 - the /api/memory routes; registered here, once Handler and route exist
 
 __all__ = ["serve", "App", "auth_mod"]

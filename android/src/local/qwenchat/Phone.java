@@ -312,10 +312,37 @@ final class Phone {
         LocalLlama.cancelWarm();
         worker.execute(() -> {
             if (gen != warmGen.get() || reply != null || stopLoad || !loaded()) return;
-            String system = sp.getString("instructions", "").trim();
+            String system = withMemory(sp.getString("instructions", "").trim(), null);
             JSONArray tools = offeredTools();
             String toolsJson = tools.length() > 0 ? tools.toString() : "";
             LocalLlama.warm(system, toolsJson, thinking());
+        });
+    }
+
+    /**
+     * The instructions as the model on the phone is given them: with your core memory block after them
+     * ({@link Memory}), unless the chat is kept out of memory. The block is part of what is read ahead while the
+     * phone is idle (scheduleWarm), so it costs nothing when a message is sent.
+     */
+    private String withMemory(String system, JSONObject chat) {
+        if (chat != null && !chat.optBoolean("memory", true)) return system;
+        return Memory.withCore(system, app.memory.section());
+    }
+
+    /** The core block was changed on the phone itself: it is read ahead again, and sent to the server if there is one. */
+    void memoryChanged() {
+        scheduleWarm();
+        syncMemory();
+    }
+
+    /** Brings the phone's copy of your memory up to date, off the main thread; a changed copy is read ahead again. */
+    void syncMemory() {
+        io.execute(() -> {
+            try {
+                if (app.memory.sync(app.api)) main.post(this::scheduleWarm);
+            } catch (Api.Failure failure) {
+                // no connection, or a server from before memory: the copy stays as it is
+            }
         });
     }
 
@@ -549,7 +576,7 @@ final class Phone {
     }
 
     private static void change(JSONObject chat, JSONObject body) {
-        for (String key : new String[]{"title", "system_prompt", "effort", "pinned", "web_search"}) {
+        for (String key : new String[]{"title", "system_prompt", "effort", "pinned", "web_search", "memory"}) {
             if (body.has(key)) put(chat, key, body.opt(key));
         }
         JSONObject modes = body.optJSONObject("tools"); // as on the server: the sources named change, the others stay
@@ -624,6 +651,7 @@ final class Phone {
                     text = text.substring(end + 6);
                 }
                 files = stored.length() - text.length();
+                stored = app.memory.asRead(stored, m);
                 if (m.optBoolean("voice")) stored = stored + "\n\n" + VOICE_NOTE;
                 text = stored;
             }
@@ -643,7 +671,7 @@ final class Phone {
         }
 
         String own = Api.str(chat, "system_prompt");
-        String system = (own != null ? own : sp.getString("instructions", "")).trim();
+        String system = withMemory((own != null ? own : sp.getString("instructions", "")).trim(), chat);
         JSONArray offered = offeredTools();
         String toolsJson = offered.length() > 0 ? offered.toString() : "";
 
@@ -840,6 +868,11 @@ final class Phone {
                 }
                 user = local ? LocalStore.add(data, "user", blocks + content, "done") : provisional(messages, "user", blocks + content, "done");
                 if (body.optBoolean("voice")) put(user, "voice", true); // spoken: the reply is read aloud (see VOICE_NOTE)
+                // the facts from your memory that bear on this message go with it, and stay with it (Memory)
+                if (data.optJSONObject("chat").optBoolean("memory", true)) {
+                    JSONArray remembered = app.memory.attach(content, messages);
+                    if (remembered.length() > 0) put(user, "memory", remembered);
+                }
                 // until the reply is done the server has nothing of this exchange: should the app be killed
                 // meanwhile, the message comes back as that chat's draft (see the constructor)
                 if (!local && !content.trim().isEmpty()) sp.edit().putString("pending." + id, content).apply();
@@ -865,6 +898,7 @@ final class Phone {
     /** {@code sent} with the mark of a spoken message, when {@code message} has it. */
     private static JSONObject spoken(JSONObject message, JSONObject sent) {
         if (message.optBoolean("voice")) put(sent, "voice", true);
+        if (message.optJSONArray("memory") != null) put(sent, "memory", message.optJSONArray("memory")); // what memory gave it
         return sent;
     }
 
@@ -1065,7 +1099,7 @@ final class Phone {
         // ---- what the model is given -------------------------------------------------------
         private String instructions() {
             String own = Api.str(chat(), "system_prompt");
-            return (own != null ? own : sp.getString("instructions", "")).trim();
+            return withMemory((own != null ? own : sp.getString("instructions", "")).trim(), chat());
         }
 
         /**
@@ -1083,6 +1117,7 @@ final class Phone {
                 String role = m.optString("role"), text = m.optString("content");
                 boolean user = "user".equals(role);
                 if (m.optLong("id") < first || !user && !"assistant".equals(role) || text.trim().isEmpty()) continue;
+                if (user) text = app.memory.asRead(text, m);
                 if (user && m.optBoolean("voice")) text = text + "\n\n" + VOICE_NOTE;
                 out.put(Api.json("role", role, "content", text));
             }
@@ -1734,7 +1769,7 @@ final class Phone {
                     JSONObject m = messages.optJSONObject(i);
                     if (m == null) continue;
                     JSONObject added = LocalStore.add(copy, m.optString("role"), m.optString("content"), m.optString("status", "done"));
-                    for (String key : new String[]{"reasoning", "error", "stats", "searches", "attachments", "created", "voice"}) {
+                    for (String key : new String[]{"reasoning", "error", "stats", "searches", "attachments", "created", "voice", "memory"}) {
                         if (m.has(key)) put(added, key, m.opt(key));
                     }
                 }

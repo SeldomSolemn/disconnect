@@ -57,9 +57,20 @@ DEFAULTS = {
     "phone_models_dir": "~/.local/share/qwen-chat/phone",
     # the message that asks the model for notes when a conversation is shortened; empty: the one in compact.py
     "compact_prompt": "",
+    # memory (memory.py): how long nothing may have been asked of the model, and a conversation must have been
+    # quiet, before the idle model is asked what in it is worth remembering (memory_worker.py); how often that
+    # is checked; the message that asks (empty: the one in memory_worker.py)
+    "memory_quiet_seconds": 180,
+    "memory_poll_seconds": 30,
+    "memory_extract_prompt": "",
+    # an embedding server on this machine (http://127.0.0.1:port, the /v1/embeddings form), so that facts are
+    # also found by meaning; empty: by their words only. Any address that is not loopback is refused
+    "memory_embed_url": "",
+    "memory_embed_model": "",
     "app_name": "Chat",
 }
 
+_FLOAT_KEYS = {"memory_quiet_seconds", "memory_poll_seconds"}
 _INT_KEYS = {"max_tool_calls", "listen_port", "session_days", "max_output_tokens", "search_results", "code_timeout", "code_memory_mb",
              "code_disk_mb"}
 _BOOL_KEYS = {"model_control", "cookie_secure", "trust_forwarded_for", "web_search", "code"}
@@ -87,6 +98,8 @@ def load():
             continue
         if key in _INT_KEYS:
             cfg[key] = int(raw)
+        elif key in _FLOAT_KEYS:
+            cfg[key] = float(raw)
         elif key in _BOOL_KEYS:
             cfg[key] = raw.strip().lower() in ("1", "true", "yes", "on")
         elif key in _LIST_KEYS:

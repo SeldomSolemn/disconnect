@@ -25,6 +25,7 @@ refuses; a request for a refused one is answered with an error, as llama-server 
 """
 
 import json
+import re
 import os
 import sys
 import threading
@@ -126,6 +127,7 @@ class State:
     sleeping = False  # as after --sleep-idle-seconds: set with POST /_sleep {"wake": seconds}
     wake_s = 0.0
     woke = []  # the paths of the requests that arrived while it slept
+    embedded = []  # the texts /v1/embeddings was asked for
     wake_lock = threading.Lock()
 
 
@@ -136,6 +138,63 @@ def wake(path):
             State.woke.append(path)
             time.sleep(State.wake_s)
             State.sleeping = False
+
+
+MEMORY_MARK = "[From the app's memory, not from the user."
+# words that mean about the same, for the stand-in embeddings: each group is one direction
+CONCEPTS = [{"cook", "dinner", "recipe", "eat", "vegetarian", "meat", "food", "meal"},
+            {"dog", "pet", "puppy", "walk", "vet"},
+            {"lisbon", "berlin", "city", "live", "lives", "moved", "home"}]
+
+
+def embedding(text):
+    """A small vector that is the same for the same text and close for texts about the same thing."""
+    vec = [0.0] * 16
+    for word in re.findall(r"[a-z]+", text.lower()):
+        slot = next((i for i, group in enumerate(CONCEPTS) if word in group), None)
+        if slot is not None:
+            vec[slot] += 1.0
+    if not any(vec):
+        vec[3 + sum(map(ord, text)) % 13] = 1.0
+    return vec
+
+
+def proposals(messages):
+    """What the stand-in model lists when it is asked what is worth remembering: the user's messages say it.
+
+    MEMFACT text            a fact, quoted from the message      MEMFACT@2024-03 text   with the time it began
+    MEMUPDATE 3 text        replaces fact 3                       MEMEND 3               fact 3 is over
+    MEMINVENT text          a fact with a quote the user never wrote
+    MEMGARBAGE              no list at all
+    """
+    ask = messages[-1]["content"]
+    said = [m.get("content") or "" for m in messages[:-1] if m["role"] == "user"]
+    if "Only consider what the user said after that message." in ask:
+        begins = ask.split("that begins:\n\"", 1)[1].split("\"\n", 1)[0]
+        for index, text in enumerate(said):
+            if " ".join(text.split()).startswith(begins):
+                said = said[index + 1:]
+                break
+    if any("MEMGARBAGE" in text for text in said):
+        return "I could not find anything to list."
+    out = []
+    for text in said:
+        for line in text.splitlines():
+            line = line.split("\n\n[From the app", 1)[0].strip()
+            word, _, rest = line.partition(" ")
+            if word.startswith("MEMFACT"):
+                item = {"op": "add", "text": rest, "quote": line}
+                if "@" in word:
+                    item["valid_from"] = word.split("@", 1)[1]
+                out.append(item)
+            elif word == "MEMINVENT":
+                out.append({"op": "add", "text": rest, "quote": "words the user never wrote"})
+            elif word == "MEMUPDATE":
+                number, _, new = rest.partition(" ")
+                out.append({"op": "update", "id": int(number), "text": new, "quote": line})
+            elif word == "MEMEND":
+                out.append({"op": "end", "id": int(rest.split()[0]), "quote": line})
+    return "Here is the list.\n```json\n" + json.dumps(out) + "\n```"
 
 
 def pieces(text, size=6):
@@ -173,6 +232,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"sleeping": State.sleeping, "woke": State.woke})
         elif self.path == "/_requests":
             self._json(200, State.requests)
+        elif self.path == "/_embedded":
+            self._json(200, State.embedded)
         else:
             self._json(404, {"error": {"message": "not found"}})
 
@@ -188,6 +249,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/tokenize":
             self._json(200, {"tokens": [1] * (len(body.get("content") or "") // 3)})
+            return
+        if self.path == "/v1/embeddings":
+            State.embedded.append(body.get("input"))
+            self._json(200, {"data": [{"index": i, "embedding": embedding(text)}
+                                      for i, text in enumerate(body.get("input") or [])]})
             return
         if self.path != "/v1/chat/completions":
             self._json(404, {"error": {"message": "not found"}})
@@ -240,7 +306,13 @@ class Handler(BaseHTTPRequestHandler):
             if rest[:1].isalpha():  # the TWICE or FOREVER of the keyword
                 rest = rest.split(None, 1)[1] if len(rest.split(None, 1)) > 1 else ""
             call = ("web_search", {"query": (rest.strip() or "nothing")[:80] + (f" {results + 1}" if wanted > 1 else "")})
-        if last.startswith("This conversation is getting too long"):
+        if last.startswith(MEMORY_MARK):
+            # asked what is worth remembering (memory_worker.py)
+            answer = pieces(proposals(messages), 12)
+            if any("MEMSLOW" in (m.get("content") or "") for m in messages[:-1]):
+                delay = 0.2
+            call = None
+        elif last.startswith("This conversation is getting too long"):
             # asked for notes (compaction): say what was asked, so tests can tell
             if any("NONOTES" in (m.get("content") or "") for m in messages[:-1]):
                 answer = pieces("no")

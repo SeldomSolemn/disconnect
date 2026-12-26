@@ -552,7 +552,10 @@ That build is debuggable and is not meant for the phone.
       Msg.java  Version.java
     native/               engine.cpp, cores.h, llama_jni.cpp, CMakeLists.txt: llama.cpp for the phone (see Build)
                           voice.cpp, voice_jni.cpp: whisper.cpp and the Phonon voice
-    tests/                small programs that try the parts without Android in them on this computer:
+    tests/                small programs that try the parts without Android in them on this computer
+                          (MemoryTest tries Memory.java, the phone's side of the server's memory: Memory.java alone
+                          decides what the model on the phone is given, MemoryStore.java keeps the copy that
+                          GET /api/memory/sync brings, MemorySheet.java is Settings, Memory):
                           javac -d /tmp/t src/local/qwenchat/Speakable.java tests/SpeakableTest.java && java -cp /tmp/t local.qwenchat.SpeakableTest
                           (likewise SpeechGate, Turns, ChatDates, WeatherPlace, When, Names, Meant)
                           tool-requests.txt, tools-json.sh: see "Tools for the phone's model" under Build

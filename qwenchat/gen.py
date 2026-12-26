@@ -9,11 +9,13 @@ import http.client
 import json
 import re
 import socket
+import sqlite3
 import threading
 import time
 from urllib.parse import urlsplit
 
 from . import compact as compact_mod
+from .memory import with_recall
 from .tools import MAX_OUT_CHARS, MAX_RESULT_CHARS, loosened
 
 SAVE_EVERY = 3.0  # seconds between saves of a reply that is still being written
@@ -334,6 +336,7 @@ class Generation:
         self.compaction = chat.get("compaction")  # notes in place of the older messages (compact.py)
         self.compacted = False  # in this reply
         self.no_compact = False  # it failed once in this reply: do not try again
+        self.memory_used = None  # what this reply is given of the user's memory (_recall)
 
     # ---- what browsers see -----------------------------------------------------------------
     def emit(self, event):
@@ -491,7 +494,7 @@ class Generation:
             elif m["role"] in ("user", "assistant") and (m["content"].strip() or m.get("attachments")):
                 text = with_attachments(m["content"], m.get("attachments"))
                 if m["role"] == "user":
-                    text = with_voice_note(text, m.get("voice"))
+                    text = with_voice_note(with_recall(text, m.get("memory")), m.get("voice"))
                 groups.append((m["id"], m["role"], [{"role": m["role"], "content": text}]))
         # calibrate the size estimate with what the server counted last time
         ratio = DEFAULT_CHARS_PER_TOKEN
@@ -503,7 +506,11 @@ class Generation:
         system = self.chat.get("system_prompt")
         if system is None:
             system = store.get_setting("system_prompt", "")
-        return groups, (system or "").strip(), ratio, int(store.get_setting("max_output_tokens", cfg["max_output_tokens"]))
+        system = (system or "").strip()
+        memory = getattr(self.manager, "memory", None)
+        if memory is not None:
+            system = memory.with_core(system, self.chat)  # the user's core block, after the instructions
+        return groups, system, ratio, int(store.get_setting("max_output_tokens", cfg["max_output_tokens"]))
 
     def _messages(self, groups):
         head = [compact_mod.notes_message(self.compaction)] if self.compaction else []
@@ -543,7 +550,22 @@ class Generation:
         """The most a prompt may take: the window less the room kept for the reply."""
         return n_ctx - (min(max_out, n_ctx // 4) + 512)
 
+    def _recall(self):
+        """Memory's part in this reply (memory.py): the facts that go with the message being answered are chosen
+        once and stored with it, and the clients are told what the reply is given."""
+        memory = getattr(self.manager, "memory", None)
+        if memory is None:
+            return
+        try:
+            self.memory_used = memory.recall_for(self.manager.store, self.chat, self.message_id,
+                                                 (self.compaction or {}).get("upto", 0))
+        except sqlite3.Error:
+            return  # a memory file that cannot be read: the reply is written without it
+        if self.memory_used["core"] or self.memory_used["facts"]:
+            self.emit({"t": "memory", **self.memory_used})
+
     def _generate(self):
+        self._recall()
         groups, system, ratio, max_out = self._history()
         if not groups:
             raise UpstreamError("There is no message to answer.")
@@ -577,6 +599,9 @@ class Generation:
         stats["notes_upto"] = (self.compaction or {}).get("upto", 0)  # which notes these numbers were counted with
         if self.compacted:
             stats["compacted"] = True
+        if self.memory_used and (self.memory_used["core"] or self.memory_used["facts"]):
+            # which memories this reply was given: the core block's version, and the ids of the facts
+            stats["memory"] = {"core": self.memory_used["core"], "facts": [f["id"] for f in self.memory_used["facts"]]}
         done = sum(1 for s in self.searches if not s.get("error") and s.get("kind", "web") == "web")
         if done:
             stats["searches"] = done
@@ -1099,6 +1124,9 @@ class Generations:
         self.model_gate = None  # Model.gate, set by the app: replies wait for a switch of the model
         self.model_effort = None  # Model.effort, set by the app: the chat's thinking level as the running model takes it
         self.trim_marks = {}  # chat id -> the first message kept when messages last had to be left out
+        self.memory = None  # memory.Memory, set by the app: the core block and the facts that go with a message
+        self.on_start = None  # called when a reply begins: work done in idle time makes way (memory_worker.py)
+        self.activity = time.time()  # when a reply last began or ended
 
     def auto_compact(self):
         return bool(self.store.get_setting("compact", True))
@@ -1142,12 +1170,16 @@ class Generations:
             message_id = self.store.add_message(chat["id"], "assistant", "", status="generating")
             gen = Generation(self, chat, message_id, local, model)
             self.active[chat["id"]] = gen
+            self.activity = time.time()
+        if self.on_start is not None:
+            self.on_start()
         threading.Thread(target=gen.run, name=f"gen-{chat['id']}", daemon=True).start()
         return gen
 
     def finished(self, gen, status):
         """A reply ended. True when a queued message was sent after it and its reply has begun."""
         with self.lock:
+            self.activity = time.time()
             if self.active.get(gen.chat_id) is gen:
                 del self.active[gen.chat_id]
             if status != "done":
