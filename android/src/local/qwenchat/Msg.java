@@ -18,6 +18,8 @@ final class Msg {
     JSONArray searches = new JSONArray();
     /** A message of yours that was spoken: its answer is read aloud, and the model was told so. */
     boolean voice;
+    /** The facts from your memory that went with a message of yours: [{"id", "text"}]. */
+    JSONArray memory = new JSONArray();
 
     static Msg from(JSONObject o) {
         Msg m = new Msg();
@@ -42,6 +44,8 @@ final class Msg {
         JSONArray searches = o.optJSONArray("searches");
         if (searches != null) m.searches = searches;
         m.voice = o.optBoolean("voice");
+        JSONArray memory = o.optJSONArray("memory");
+        if (memory != null) m.memory = memory;
         return m;
     }
 
@@ -50,7 +54,7 @@ final class Msg {
         JSONArray files = new JSONArray();
         for (int i = 0; i < fileNames.length; i++) files.put(Api.json("name", fileNames[i], "chars", fileChars[i]));
         return Api.json("id", id, "role", role, "content", content, "reasoning", reasoning, "status", status, "error", error,
-                "stats", stats, "searches", searches, "attachments", files, "voice", voice);
+                "stats", stats, "searches", searches, "attachments", files, "voice", voice, "memory", memory);
     }
 
     boolean isUser() {
@@ -58,6 +62,6 @@ final class Msg {
     }
 
     String signature() {
-        return id + ":" + status + ":" + content.length() + ":" + content.hashCode() + ":" + reasoning.length() + ":" + error + ":" + stats.toString().hashCode() + ":" + fileNames.length + ":" + searches.toString().hashCode();
+        return id + ":" + status + ":" + content.length() + ":" + content.hashCode() + ":" + reasoning.length() + ":" + error + ":" + stats.toString().hashCode() + ":" + fileNames.length + ":" + searches.toString().hashCode() + ":" + memory.length();
     }
 }

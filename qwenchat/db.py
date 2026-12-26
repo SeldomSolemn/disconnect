@@ -24,7 +24,8 @@ CREATE TABLE IF NOT EXISTS chats (
     web_search    INTEGER NOT NULL DEFAULT 0,
     compaction    TEXT,
     tools         TEXT,
-    pinned        REAL NOT NULL DEFAULT 0
+    pinned        REAL NOT NULL DEFAULT 0,
+    memory        INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS messages (
     id        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -38,7 +39,8 @@ CREATE TABLE IF NOT EXISTS messages (
     created   REAL NOT NULL,
     attachments TEXT,
     searches  TEXT,
-    voice     INTEGER NOT NULL DEFAULT 0
+    voice     INTEGER NOT NULL DEFAULT 0,
+    memory    TEXT
 );
 CREATE INDEX IF NOT EXISTS messages_chat ON messages(chat_id, id);
 CREATE TABLE IF NOT EXISTS queue (
@@ -91,6 +93,9 @@ class Store:
             # spoken messages (voice mode) came later still
             if "voice" not in have:
                 self.db.execute("ALTER TABLE messages ADD COLUMN voice INTEGER NOT NULL DEFAULT 0")
+            # the facts from memory that were attached to a message of the user's (memory.py)
+            if "memory" not in have:
+                self.db.execute("ALTER TABLE messages ADD COLUMN memory TEXT")
             have = [row["name"] for row in self.db.execute("PRAGMA table_info(queue)")]
             if "voice" not in have:
                 self.db.execute("ALTER TABLE queue ADD COLUMN voice INTEGER NOT NULL DEFAULT 0")
@@ -103,6 +108,9 @@ class Store:
                 self.db.execute("ALTER TABLE chats ADD COLUMN tools TEXT")
             if "pinned" not in have:
                 self.db.execute("ALTER TABLE chats ADD COLUMN pinned REAL NOT NULL DEFAULT 0")
+            # 0: the chat is kept out of memory (no core block, no facts attached, nothing proposed from it)
+            if "memory" not in have:
+                self.db.execute("ALTER TABLE chats ADD COLUMN memory INTEGER NOT NULL DEFAULT 1")
             # a generation cannot survive a restart: close any message a previous run left open
             self.db.execute(
                 "UPDATE messages SET status='stopped', error='The gateway restarted while this was being written.' "
@@ -167,6 +175,7 @@ class Store:
                 tools["web"] = TOOL_MODES[web]
             chat["tools"] = tools
             chat["pinned"] = chat["pinned"] > 0
+            chat["memory"] = bool(chat["memory"])
             # the notes that stand in for the older messages when the model is asked: see compact.py
             try:
                 chat["compaction"] = json.loads(chat["compaction"]) if chat["compaction"] else None
@@ -175,7 +184,7 @@ class Store:
         return chat
 
     def update_chat(self, chat_id, **fields):
-        allowed = {"title", "system_prompt", "effort", "web_search"}
+        allowed = {"title", "system_prompt", "effort", "web_search", "memory"}
         sets, args = [], []
         for key, value in fields.items():
             if key in allowed:
@@ -230,6 +239,11 @@ class Store:
             row["attachments"] = json.loads(row["attachments"]) if row.get("attachments") else []
             row["searches"] = json.loads(row["searches"]) if row.get("searches") else []
             row["voice"] = bool(row.get("voice"))
+            # None: not decided yet; {"facts": [{"id", "text"}]} once the reply to it has begun (memory.py)
+            try:
+                row["memory"] = json.loads(row["memory"]) if row.get("memory") else None
+            except ValueError:
+                row["memory"] = None
         return row
 
     def list_messages(self, chat_id):
@@ -261,6 +275,11 @@ class Store:
     def save_searches(self, message_id, searches):
         """The tool calls made while writing a reply (web searches were the first kind), with what each returned."""
         self._run("UPDATE messages SET searches=? WHERE id=?", (json.dumps(searches) if searches else None, message_id))
+
+    def set_message_memory(self, message_id, memory):
+        """The facts from memory that go with a message of the user's, as the model is given them from now on."""
+        self._run("UPDATE messages SET memory=? WHERE id=?",
+                  (json.dumps(memory, ensure_ascii=False) if memory is not None else None, message_id))
 
     def delete_messages_from(self, chat_id, message_id):
         """Delete message_id and everything after it in the chat."""

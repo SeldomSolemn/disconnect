@@ -79,6 +79,7 @@ If the first frame is binary audio, it is treated as audio and defaults are used
 | `audio_end` | `turn`: all audio of the reply has been sent |
 | `reply_done` | `turn`, `text`, `timing` |
 | `config`, `reset` | acknowledgement |
+| `memory` | after `ready`, when the call's system prompt ends with the user's core memory block: `core` true, `rev` (the block's version). Not sent when there is no block. A start message with `"memory": false` leaves the block out of that call |
 | `error` | `message` |
 
 Audio is sent faster than real time, one chunk per sentence. The client queues it and plays it in order.

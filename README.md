@@ -41,6 +41,8 @@ telemetry, ending in a one-click setup. What works today and what is planned are
   on your own machine. For a stricter setup, make the proxy demand a client certificate (mutual TLS) and import
   that certificate into the app: only a phone holding it can reach the login at all.
 - **No message text in logs.** The access log has method, path and status only.
+- **Memory you can read.** What the gateway remembers about you is one file on your machine, shown word for
+  word as the model is given it, and nothing gets into it unless you write or approve it (see "Memory").
 
 ## Quick start
 
@@ -106,6 +108,10 @@ Defaults are in `qwenchat/config.py`. Override them in `~/.config/qwen-chat/conf
 | `session_days` | `30` | a client stays signed in this long after its last use |
 | `max_output_tokens` | `16384` | default cap for one reply; changeable in the app's settings |
 | `compact_prompt` | empty | the message that asks the model for notes when a conversation is shortened; empty uses the one in `compact.py` |
+| `memory_quiet_seconds` | `180` | how long nothing may have been asked of the model, and a conversation must have been quiet, before the idle model is asked what in it is worth remembering (see "Memory") |
+| `memory_poll_seconds` | `30` | how often that is checked |
+| `memory_extract_prompt` | empty | the message that asks for it; empty uses the one in `memory_worker.py` |
+| `memory_embed_url`, `memory_embed_model` | empty | an embedding server on this machine, so that facts are also found by meaning; an address that is not loopback is refused |
 
 ## Putting it on the internet
 
@@ -208,10 +214,95 @@ goes back to the messages themselves. `compact.py` holds the rules and the wordi
 The message that asks for the notes is `PROMPT` in `compact.py`; `"compact_prompt"` in the config
 replaces it. It is sent only for this purpose and never added to a conversation.
 
+## Memory
+
+The gateway can remember things about you from one conversation to the next. All of it is kept in one
+file on your own machine, `memory.db` next to `chat.db`, and all of it can be read, changed and deleted:
+in the app (Settings, Memory), over the API below, with `qwen-chat memory` in a terminal, or with
+`sqlite3`. `memory.py` holds the store and the wording, `memory_worker.py` the part that runs while the
+model is idle, `memory_api.py` the routes.
+
+There are two layers.
+
+- **The core block** is a short text that you write and edit yourself, at most 4000 characters: who you
+  are, what every conversation should know. It is added to the end of the instructions (the system
+  message), so llama-server reads it once and keeps it in its cache of the conversation; it costs no
+  reading from one message to the next. Voice calls get the same block after the voice preset
+  (`duplex/memory.py` reads it from the same file, read-only; the voice server's `/preset` shows the whole
+  text, `--no-memory` leaves it out), and it is part of what the voice server preloads before a call. `GET /api/memory/core`
+  answers with the text and with `"section"`: the block exactly as the model is given it, heading
+  included. Every earlier version is kept (`/api/memory/core/history`). Changing the block changes the
+  front of every conversation, so the next message of a chat is read from the start once.
+- **Facts** are single sentences ("User has a dog named Biscuit."), each with two pairs of times: when it
+  held in the world (`valid_from`, `valid_to`) and when memory held it (`created`, `expired`), and the
+  conversation and message it came from. A fact that stops being true is given an end date and stays on
+  record as past; a new wording closes the old row and points back at it; only deleting removes
+  something, and then for good (deleted text is overwritten in the file, and the write-ahead log is
+  emptied). When you send a message, the facts that bear on it, six at most and within 256 tokens
+  (`recall_tokens`), are put after it for the model to read. They are stored with the message, so the
+  same text is sent every time after that and the model's cache stays valid, and so that you can see
+  them: the chat's view has `"memory": [{"id", "text"}]` on your message, the reply's `stats.memory`
+  names the core block's version and the facts' ids, and the event stream carries
+  `{"t": "memory", "core": version, "facts": [...]}` when a reply begins. A fact a chat was already
+  given is not given to it again.
+
+**Which facts bear on a message.** They are found with SQLite's full-text search (FTS5, word forms
+matched by its stemmer). A fact counts when it shares with the message a word that few facts have, or
+three words of any kind; one common word is not a reason to bring a fact up, and most messages get
+nothing. `POST /api/memory/recall {"text": "..."}` says what a message would be given, and why. Matching
+by words misses a fact that is related in meaning only ("what should I cook" and "is vegetarian"). Two
+answers to that: such things belong in the core block, which every conversation has; and with
+`memory_embed_url` set to an embedding server on the same machine (a llama-server started with
+`--embeddings` and a small embedding model) facts are also found by meaning, the two lists merged by
+rank. That is off by default: it is one more model to run, and the gateway stays standard library
+only (vectors are compared in plain Python, which is fast enough for the few thousand facts a person
+has). An address that is not loopback is refused at start.
+
+**Nothing is remembered by itself.** A fact is something you wrote (`POST /api/memory/facts`) or
+something you approved. With "Propose facts" on (`{"extract": true}` in `PATCH /api/memory`; it is off
+until you turn it on), the model is asked, after a conversation has been quiet for `memory_quiet_seconds`
+and while nobody is using it, what the user said about themselves that is worth keeping. Only
+conversations that go on after you turned it on are gone through; an older one only when you ask for it
+(`POST /api/memory/extract`). What it lists
+goes into a queue (`GET /api/memory/pending`), each item with the words of yours it rests on, and
+whether those words were really found in your messages. You approve an item, as it is or in your own
+words, send it to the core block instead, or reject it; a rejected proposal is deleted and only a hash
+of it stays, so that it is not proposed again. Until you approve it, an item is given to no model.
+
+The request is the conversation exactly as the model last read it with one message added, so
+llama-server only has to write (the way notes are asked for, see above). It is dropped the moment a
+reply begins anywhere, a model that sleeps is left asleep unless you allow waking it
+(`"extract_wake"`), and the model is never started for it. The message that asks is `PROMPT` in
+`memory_worker.py` (`GET /api/memory` shows the one in use; `"memory_extract_prompt"` in the config
+replaces it). It is never added to a conversation.
+
+A chat can be kept out of all this: `PATCH /api/chats/<id>` with `{"memory": false}` (in the app: the
+chat's instructions sheet). It is then given no core block and no facts, and nothing is proposed from
+it. Deleting a chat deletes what was proposed from it; facts you approved stay, and say that their
+conversation is gone.
+
+| Route | |
+|---|---|
+| `GET /api/memory` | the switches, the core block, counts, the request in use, what the worker is doing |
+| `PATCH /api/memory` | `{"core", "recall", "extract", "extract_wake": true/false, "recall_tokens": n}` |
+| `GET`, `PATCH /api/memory/core` | the block; `{"text", "base_rev"}` to change it (409 when another device changed it since) |
+| `GET`, `POST /api/memory/facts` | `?state=current\|past\|replaced\|all`; `{"text", "valid_from"?, "valid_to"?}` adds one |
+| `GET`, `PATCH`, `DELETE /api/memory/facts/N` | one fact with its earlier wordings; change it; delete it for good |
+| `POST /api/memory/search`, `/recall` | `{"q"}`: search the facts; `{"text"}`: what that message would be given |
+| `GET /api/memory/pending`, `POST /api/memory/pending/N` | the queue; `{"action": "approve" \| "reject", "text"?, "to": "facts" \| "core"}` |
+| `POST /api/memory/extract` | `{"chat": id}`: go through that conversation now |
+| `GET /api/memory/sync?since=rev` | the core block and the facts in use, for the model on the phone; nothing when unchanged |
+| `GET /api/memory/export`, `POST /api/memory/wipe` | all of it as JSON; `{"confirm": "wipe"}` deletes all of it |
+
+Texts to search for go in the body of a POST, never in the address, since a proxy may log addresses.
+The phone keeps a copy for its own model (see [android/README.md](android/README.md)). What memory
+cannot do yet: facts are not attached to the turns of a voice call (a call has the core block only),
+and conversations that stay on the phone are not gone through.
+
 ## Context
 
 `GET /api/chats/<id>/context` says what fills the model's context window in a chat: tokens per part
-(instructions, the definitions of the tools that are on, your messages, attached files, replies,
+(instructions, what memory adds, the definitions of the tools that are on, your messages, attached files, replies,
 tool calls and their results, the thoughts of the last reply), counted with llama-server's `/tokenize`, plus whatever the server counted beyond
 those texts (the chat template's markers). When the model is not running the sizes are estimated from
 the length of the text and `"exact"` is false.
@@ -509,6 +600,8 @@ code directly (skipped where bubblewrap is missing).
     qwenchat/   config.py  db.py  auth.py  gen.py (reply worker)  search.py (web search)  context.py (what fills the window)
                 tools.py (what the model may use, skills)  sandbox.py (the box for running code)  mcp.py (tool servers)
                 compact.py (notes in place of older messages)
+                memory.py (what is remembered about you)  memory_worker.py (proposals while the model is idle)
+                memory_api.py (the /api/memory routes)
                 model.py (start/stop)
                 phone.py (model files for the phone)  ask.py (a question from the phone's model)
                 voice.py (the voice's files for the phone)

@@ -544,6 +544,13 @@ final class Sheets {
             }, null);
         });
         box.addView(save, gap(a, 16));
+        // off: this chat is given nothing from your memory, and nothing is proposed from it
+        LinearLayout memory = Rows.card(a);
+        Rows.add(memory, Rows.toggle(a, R.drawable.ic_person, "Memory in this chat", "Your core block and facts; proposals from it",
+                a.chat.optBoolean("memory", true), on -> a.call("PATCH", "/api/chats/" + id, Api.json("memory", on), result -> {
+                    if (id.equals(a.chatId)) a.chatChanged(result.optJSONObject("chat"));
+                }, null)));
+        box.addView(memory, gap(a, 16));
         dialog.show();
     }
 
@@ -815,6 +822,7 @@ final class Sheets {
 
             LinearLayout app = Rows.card(a);
             Rows.add(app, Rows.link(a, R.drawable.ic_palette, "Appearance", null, Theme.label(a), () -> appearance(a)));
+            Rows.add(app, Rows.link(a, R.drawable.ic_person, "Memory", null, null, () -> MemorySheet.show(a)));
             Rows.add(app, Rows.link(a, R.drawable.ic_mic, "Voice", null, null, () -> VoiceSheet.show(a)));
             Rows.add(app, Rows.link(a, R.drawable.ic_panel, "Assistant panel", null, null, () -> assistantPanel(a)));
             Rows.add(app, Rows.toggle(a, R.drawable.ic_bell, "Notify when a reply is done", null, a.prefs.notifyReplies(), on -> {

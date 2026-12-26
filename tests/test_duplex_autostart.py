@@ -526,6 +526,36 @@ class VoiceAndWakeTest(CallTest):
         self.assertEqual(self.posts(), posts)
         await ws.close()
 
+    async def test_a_changed_core_memory_block_is_preloaded_before_the_next_call(self):
+        from qwenchat import memory as user_memory
+        store = user_memory.MemoryStore(os.path.join(self.tmp, "gateway"))
+        try:
+            await self.start_model()
+            client, cfg = await self.duplex()          # warms the preset at its start
+            cfg["memory_db"] = str(store.path)         # an empty block: the calls are as without memory
+            ws, msg = await self.call(client)
+            self.assertEqual(json.loads(msg.data)["type"], "ready")
+            await ws.close()
+            posts = self.posts()
+            core = store.set_core("Is vegetarian.")    # the user writes the block in the app
+            ws, msg = await self.call(client)
+            self.assertEqual(json.loads(msg.data), {"type": "status", "phase": "warming"}, msg)
+            msg = await asyncio.wait_for(ws.receive(), 30)
+            self.assertEqual(json.loads(msg.data)["type"], "ready", msg)
+            self.assertEqual(self.posts(), posts + 1, "the preset with the block is preloaded once")
+            msg = await asyncio.wait_for(ws.receive(), 30)   # the phone is told that the call has the block
+            self.assertEqual(json.loads(msg.data), {"type": "memory", "core": True, "rev": core["rev"]})
+            await ws.close()
+            text = await (await client.get("/preset")).text()
+            self.assertEqual(text, "Speak briefly.\n\n" + user_memory.CORE_HEAD + "Is vegetarian.\n")
+            # unchanged: the next call is ready at once
+            ws, msg = await self.call(client)
+            self.assertEqual(json.loads(msg.data)["type"], "ready")
+            self.assertEqual(self.posts(), posts + 1)
+            await ws.close()
+        finally:
+            store.db.close()
+
     async def test_calls_that_arrive_together_wake_the_model_once(self):
         await self.start_model()
         client, cfg = await self.duplex()

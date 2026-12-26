@@ -76,6 +76,11 @@ final class MessageView extends LinearLayout {
         bubble.setPadding(Ui.dp(c, 14), Ui.dp(c, 10), Ui.dp(c, 14), Ui.dp(c, 10));
         bubble.setMaxWidth((int) (Math.min(c.getResources().getDisplayMetrics().widthPixels, Ui.dp(c, 760)) * 0.86f));
         addView(bubble, new LayoutParams(Ui.WRAP, Ui.WRAP));
+        if (msg.memory.length() > 0) { // what memory put with this message; a tap shows the notes, word for word
+            TextView remembered = Ui.action(c, msg.memory.length() == 1 ? "1 note from memory" : msg.memory.length() + " notes from memory");
+            remembered.setOnClickListener(v -> MemorySheet.attached(c, msg.memory));
+            addView(remembered, new LayoutParams(Ui.WRAP, Ui.WRAP));
+        }
 
         LinearLayout row = Ui.row(c);
         int lines = 1;

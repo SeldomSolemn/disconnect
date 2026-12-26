@@ -4,9 +4,10 @@ import json
 
 from .compact import NOTES_HEAD
 from .gen import DEFAULT_CHARS_PER_TOKEN, with_attachments, with_searches
+from .memory import recall_note
 
 # the order the parts are listed in
-PARTS = ("instructions", "tool", "notes", "user", "files", "replies", "searches", "thoughts")
+PARTS = ("instructions", "memory", "tool", "notes", "user", "files", "replies", "searches", "thoughts")
 
 
 def _units(row):
@@ -25,13 +26,13 @@ def _units(row):
     if row["role"] == "user":
         files = with_attachments("", row.get("attachments"))
         if row["content"].strip() or files:
-            return [[("files", files), ("user", row["content"])]]
+            return [[("files", files), ("user", row["content"]), ("memory", recall_note(row.get("memory")))]]
     elif row["role"] == "assistant" and row["content"].strip():
         return [[("replies", row["content"])]]
     return []
 
 
-def breakdown(store, upstream, cfg, chat, tools, writing=False):
+def breakdown(store, upstream, cfg, chat, tools, writing=False, memory=None):
     """The window as it stands after the last reply.
 
     Sizes come from the model's own tokenizer while it is running, and from the length of the
@@ -56,6 +57,8 @@ def breakdown(store, upstream, cfg, chat, tools, writing=False):
     if system is None:
         system = store.get_setting("system_prompt", "")
     texts["instructions"].append((system or "").strip())
+    if memory is not None:  # the core block, and (per message, in _units) the facts attached from memory
+        texts["memory"].append(memory.core_for(chat))
     files = [a for row in rows if row["role"] == "user" for a in row.get("attachments") or ()]
     for definition in tools.offered(chat.get("tools"), chat["id"], files)[0]:
         texts["tool"].append(json.dumps(definition, ensure_ascii=False))
