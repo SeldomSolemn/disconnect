@@ -5,7 +5,8 @@ Qwen4-35B-A3B, but it only needs llama-server's OpenAI-style API), with a native
 One user, one password, no accounts. There is no web page: the server answers its API and nothing else.
 
 - `qwenchat/` is the gateway (Python, standard library only: nothing to install).
-- `android/` is the Android app (plain Java, no Gradle, no AndroidX, no Google services; see `android/README.md`).
+- `duplex/` is the local full-duplex voice server (streaming speech input, Silero VAD, Kokoro TTS, barge-in, and wake-on-call).
+- `android/` is the Android app (plain Java, no Gradle, no AndroidX, no Google services; runs both against your home server and natively on-device; see `android/README.md`).
 - `cli/qchat` is the client for a Linux terminal.
 - `deploy/` has a systemd user unit and an example Caddy site.
 
@@ -15,6 +16,7 @@ gateway, in SQLite.
 
 Companion project: the llama.cpp build and patches this was developed against (SolemnLlama) are at
 https://github.com/SeldomSolemn/SolemnLlama
+Project page: https://seldomsolemn.com/products/disconnect
 
 ## Mission
 
