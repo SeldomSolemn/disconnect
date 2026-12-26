@@ -23,7 +23,7 @@ cover three levels of hardware, so that people can start with whatever they alre
 
 | Tier | Hardware | Where the model runs | Status |
 |---|---|---|---|
-| 1. Phone | Popular Android phones, including mid-range ones | On the phone itself, no server needed | Planned |
+| 1. Phone | Popular Android phones, including mid-range ones | On the phone itself, no server needed | Works today on Pixel 9 Pro XL; mid-range phone testing planned |
 | 2. Budget GPU | Low-cost AMD cards, such as 16 GB cards | On the user's own computer, reached from the phone | Engine work is in [SolemnLlama](https://github.com/SeldomSolemn/SolemnLlama); not yet tested on budget cards |
 | 3. Mid-range GPU | Affordable mid-range cards such as the Radeon RX 9070 XT 16 GB | On the user's own computer, reached from the phone | Works today on one RX 9070 XT |
 
@@ -43,9 +43,19 @@ Every tier follows the same rules: all local, all private, zero telemetry.
 - **Zero telemetry.** No analytics, crash reporting, or update checks. Model output cannot make a
   client call out. Logs hold method, path, and status, never message text. Web search is the only
   optional outbound call and is off by default.
+- **On-device Android mode (Tier 1).** Bundled `llama.cpp` native library via JNI inside the
+  Android app, with a remote-server / on-device toggle, on-device SQLite chat storage, a
+  hash-verified starter model downloader, and bring-your-own GGUF import. Verified in daily use on
+  a Pixel 9 Pro XL.
+- **Full-duplex voice.** Real-time streaming voice calls from the Android app over the user's own
+  reverse proxy, using a streaming audio encoder on the local model, Silero VAD with barge-in,
+  local Phonon TTS voices with live previews, and automatic model mode-switching when a call starts.
+- **Phone actions.** Optional on-device assistant actions (SMS and calls by contact name,
+  notification-based unread messages and replies, media controls), off by default and gated by
+  explicit Android permissions.
 - **Features.** Replies keep generating and are saved if the phone locks or loses signal; long
-  conversations are compacted; choosing, starting, and stopping the model from the clients; optional
-  tools (web search, sandboxed code, skills, MCP servers).
+  conversations are compacted; choosing, starting, and stopping the model from the clients;
+  prompt-cache preset pre-warming; optional tools (web search, sandboxed code, skills, MCP servers).
 - **Tests.** `python3 -m unittest discover -s tests` runs the gateway against stand-in servers and
   never touches the internet.
 
@@ -56,42 +66,17 @@ comfortable with a terminal and a reverse proxy. That is the gap the planned wor
 
 Nothing in this section is built yet.
 
-### Tier 1: an on-device mode on Android phones
+### Tier 1: expanding on-device mobile support
 
-For people whose phone is their only computer, and for anyone with no home server. Nothing in this
-section is built yet.
+The on-device Android mode works today on a Pixel 9 Pro XL. Remaining planned work for Tier 1:
 
-**Design.** A planned, model-agnostic on-device mode inside the existing Android app:
-
-- **Bundled llama.cpp.** The app ships llama.cpp as a native library, called from Java through JNI,
-  and runs GGUF models on the phone. Any GGUF that the bundled llama.cpp supports can be used, so
-  the mode is not tied to one model or one model maker.
-- **A "remote server / on this phone" toggle.** The user chooses between the self-hosted server
-  Disconnect uses today and a model running on the phone.
-- **On-device chat storage.** Chats in on-device mode are stored on the phone, not on any server.
-- **Hash-verified model downloader.** Models are downloaded from a short list of starter models and
-  checked against a published hash before use. The downloader contacts only the model host, and only
-  when the user asks for a download. There are no other network calls: no analytics, no crash
-  reporting, no update checks.
-- **Bring your own GGUF.** The user can import a GGUF file already on the phone instead of
-  downloading one.
-
-**Candidate starter models.** These are candidates under evaluation, not a final choice:
-
-- Qwen3.5-4B
-- Gemma 4 E2B
-- Qwen3.5-2B, for phones with less RAM
-
-Candidates are judged on answer quality, file size, speed, memory use, licence, and whether they run
-on the bundled llama.cpp. Listed models are checked to have no injected hidden system prompt in
-their chat template.
-
-**Small specialized models.** Fine-tune and train small open models for specific everyday jobs so
-they run natively on popular Android phones, and publish the weights, training recipes, and
-evaluation results in GGUF, so they work in the on-device mode like any other model.
-
-**Test on real phones.** Measure quality, speed, memory, and battery on popular mid-range Android
-phones, not only flagships, and publish what fails as well as what works.
+- **Test on mid-range phones.** Measure quality, speed, memory, and battery on popular mid-range
+  Android phones, not only flagships, and publish what fails as well as what works.
+- **Small specialized models.** Fine-tune and train small open models for specific everyday jobs so
+  they run natively on popular Android phones, and publish the weights, training recipes, and
+  evaluation results in GGUF.
+- **iOS client.** A thin SwiftUI client with `llama.cpp` Metal acceleration on top of the existing
+  Disconnect backend and model manifest (see `IOS-PLAN.md`).
 
 ### Tiers 2 and 3: easier setup for a self-hosted model
 
