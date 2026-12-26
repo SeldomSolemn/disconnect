@@ -2,6 +2,8 @@
 
     python3 -m duplex serve [--port 8652] [--input speechcpp|ear] [--tts phonon] [--voice Harper] [--fillers]
                             [--ear-vad silero|rms] [--ear-min-silence-ms N] [--ear-hold-ms N]
+                            [--turn-model auto|off|FILE] [--turn-eot X] [--turn-wait-ms N] [--turn-int X]
+    python3 -m duplex turn fetch | bench | show CLIP...      (the turn model: duplex/models/README.md)
 
 Loopback only. It has no sign-in of its own; reaching it from a phone goes through the gateway's auth later.
 """
@@ -22,6 +24,7 @@ from .llm import LLM
 from .session import Session
 from .stack import ModelStarter, ModelUnavailable
 from .tts import TTS, make_tts, pick_voice
+from . import turn
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FILLER_DIR = os.path.join(HERE, "fillers")
@@ -117,7 +120,8 @@ async def duplex_ws(request):
     def input_factory(cb):
         if input_name != "ear":
             return make_input(input_name, cb, llm_url=cfg["llm"])
-        return make_input(input_name, cb, llm_url=cfg["llm"], **stage_kw)
+        return make_input(input_name, cb, llm_url=cfg["llm"], **stage_kw,
+                          **turn.stage_kw(request.app.get("turn_model"), cfg.get("turn"), start))
 
     # the voice model: started, waited for, or swapped to from another qwen-stack mode, before the call begins.
     # Until "ready" the phone stays on "Connecting…"; when the model has to be started, swapped to, waited for or
@@ -172,6 +176,7 @@ async def health(request):
     cfg = request.app["cfg"]
     return web.json_response({"ok": True, "input": cfg["input"], "tts": cfg["tts"], "llm": cfg["llm"],
                               "inputs": sorted(INPUTS), "tts_stages": sorted(TTS), "ear": cfg.get("ear"),
+                              "turn": turn.describe(request.app.get("turn_model"), cfg.get("turn")),
                               "reasoning_effort": cfg["reasoning_effort"], "max_tokens": cfg["max_tokens"],
                               "speculate": cfg["session"].get("speculate"),
                               "preset": {"name": cfg.get("preset_name"), "path": cfg.get("preset_path"),
@@ -259,6 +264,7 @@ async def on_start(app):
     await app["llm"].start()
     app["fillers"] = load_fillers(rate=24000)
     cfg = app["cfg"]
+    app["turn_model"] = turn.load(cfg.get("turn"), log=lambda line: print(line, flush=True))
     starter = None
     if cfg.get("auto_model"):
         starter = ModelStarter(cfg["llm"], launcher=cfg.get("launcher", LAUNCHER_DEFAULT),
@@ -322,6 +328,7 @@ def main(argv=None):
                         "same utterance (default: 800 with silero; 0 with rms, where a stop is final)")
     s.add_argument("--ear-barge-ms", type=int, default=None,
                    help="--input ear: speech during a reply interrupts once it has gone on this long (default 1100)")
+    turn.add_arguments(s)
     s.add_argument("--no-auto-model", action="store_true",
                    help="do not start the voice model when a call starts (the model must be started by hand)")
     s.add_argument("--launcher", default=LAUNCHER_DEFAULT,
@@ -354,6 +361,7 @@ def main(argv=None):
     b.add_argument("--json", default=None, help="write the raw results here")
     b.add_argument("--min-silence-ms", type=int, default=None, help="ear input: silence that ends an utterance")
     b.add_argument("--hold-ms", type=int, default=None, help="ear input: how long a stopped utterance may go on")
+    turn.add_command(sub)
     v = sub.add_parser("vad", help="print where a voice detector hears speech in WAVE files (16 kHz mono 16-bit)")
     v.add_argument("clips", nargs="+")
     v.add_argument("--vad", default="silero", choices=sorted(VADS))
@@ -384,11 +392,14 @@ def main(argv=None):
                            ("barge_interrupt_ms", args.ear_barge_ms)):
             if value is not None:
                 cfg["ear"][key] = value
+        cfg["turn"] = turn.from_args(args)
         if args.input == "ear" and args.ear_vad == "silero":
             from .vad import SileroVad
             SileroVad()     # fail at the start, not at the first call, if NumPy or the model file is missing
         web.run_app(build_app(cfg), host=args.host, port=args.port, print=lambda *a: print(*a, flush=True))
         return 0
+    if args.cmd == "turn":
+        return turn.run(args)
     from . import harness
     if args.cmd == "latency":
         return asyncio.run(harness.latency(args))
