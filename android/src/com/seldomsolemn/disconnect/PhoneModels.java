@@ -244,6 +244,11 @@ final class PhoneModels {
     // ---- the server's list -----------------------------------------------------------------
     /** Asks the server what it offers. {@code done} runs on the main thread either way. */
     void refresh(Runnable done) {
+        if (!api.hasServer()) { // offline: nothing to list, and nothing to say about it
+            listProblem = null;
+            if (done != null) main.post(done);
+            return;
+        }
         new Thread(() -> {
             try {
                 JSONObject result = api.request("GET", route, null);

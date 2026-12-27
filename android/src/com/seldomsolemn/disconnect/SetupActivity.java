@@ -115,6 +115,13 @@ public final class SetupActivity extends Activity {
         connect = Ui.button(this, "Connect", Ui.PRIMARY);
         connect.setOnClickListener(v -> connect());
         box.addView(connect, Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), 0, Ui.dp(this, 24), 0, 0));
+        // no server: the model on the phone, with a .gguf file imported from the phone's storage
+        TextView offline = Ui.button(this, "Use offline (no server)", Ui.PLAIN);
+        offline.setOnClickListener(v -> useOffline());
+        box.addView(offline, Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), 0, Ui.dp(this, 10), 0, 0));
+        TextView offlineNote = Ui.text(this, "Runs a model on this phone. A server can be connected later in Settings.", 13, R.color.muted);
+        offlineNote.setGravity(Gravity.CENTER);
+        box.addView(offlineNote, Ui.margins(Ui.lp(Ui.MATCH, Ui.WRAP), 0, Ui.dp(this, 6), 0, 0));
         LinearLayout state = Ui.row(this);
         state.setMinimumHeight(Ui.dp(this, 44));
         busy = new android.widget.ProgressBar(this);
@@ -229,6 +236,13 @@ public final class SetupActivity extends Activity {
         return url;
     }
 
+    private void useOffline() {
+        app.prefs.setOffline(true);
+        app.phone.setTarget(true); // new messages go to the model on the phone
+        startActivity(new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP));
+        finish();
+    }
+
     private void connect() {
         if (!connect.isEnabled()) return; // one attempt at a time
         String url = normalize(server.getText().toString());
@@ -251,6 +265,7 @@ public final class SetupActivity extends Activity {
         Ui.enable(connect, false);
         say(true, "Connecting…");
         app.api.post("/api/login", Api.json("password", secret), ok -> {
+            app.prefs.setOffline(false);
             startActivity(new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP));
             finish();
         }, failure -> {

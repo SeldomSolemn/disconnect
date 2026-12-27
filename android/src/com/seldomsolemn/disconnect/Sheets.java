@@ -835,11 +835,19 @@ final class Sheets {
 
             LinearLayout account = Rows.card(a);
             String host = a.prefs.server().replaceFirst("^https?://", "");
-            Rows.add(account, Rows.link(a, R.drawable.ic_desktop, "Server", null, host.isEmpty() ? null : host, () -> a.confirm("Change the server?",
-                    "You sign in again with the password.", "Change server", false, () -> {
-                        dialog.dismiss();
-                        a.openSetup("Change the address or certificate, then sign in.");
-                    })));
+            if (!a.signedIn()) {
+                // offline, or signed out: signing in keeps the chats and models on the phone
+                Rows.add(account, Rows.link(a, R.drawable.ic_desktop, "Sign in to a server", null, host.isEmpty() ? "none" : host, () -> {
+                    dialog.dismiss();
+                    a.openSetup(null);
+                }));
+            } else {
+                Rows.add(account, Rows.link(a, R.drawable.ic_desktop, "Server", null, host.isEmpty() ? null : host, () -> a.confirm("Change the server?",
+                        "You sign in again with the password.", "Change server", false, () -> {
+                            dialog.dismiss();
+                            a.openSetup("Change the address or certificate, then sign in.");
+                        })));
+            }
             if (a.signedIn()) {
                 Rows.add(account, Rows.link(a, R.drawable.ic_lock, "Password", null, null, () -> password(a)));
                 Rows.add(account, Rows.link(a, R.drawable.ic_phone, "Signed-in devices", null, null, () -> devices(a)));

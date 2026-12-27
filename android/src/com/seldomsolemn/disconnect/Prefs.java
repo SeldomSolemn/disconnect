@@ -34,6 +34,18 @@ final class Prefs {
         sp.edit().putString("server", url).apply();
     }
 
+    /**
+     * Whether "Use offline" was chosen on the first screen: the app then opens without a server and without
+     * signing in, and stays that way until a server is signed in to.
+     */
+    boolean offline() {
+        return sp.getBoolean("offline", false);
+    }
+
+    void setOffline(boolean on) {
+        sp.edit().putBoolean("offline", on).apply();
+    }
+
     String cookie() {
         return decrypt(sp.getString("session", null));
     }

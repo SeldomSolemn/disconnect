@@ -478,7 +478,7 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
         files = app.files;
         if (prefs.server().isEmpty() || prefs.cookie() == null) {
             // without a session there is still the model on the phone, once one is there
-            if (app.phone.models.installed().isEmpty()) {
+            if (!OfflineGate.usableWithoutSession(!app.phone.models.installed().isEmpty(), prefs.offline())) {
                 openSetup(null);
                 return;
             }
@@ -1207,7 +1207,7 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
     private void signedOut() {
         if (!alive()) return;
         prefs.setCookie(null);
-        if (!app.phone.models.installed().isEmpty()) {
+        if (OfflineGate.usableWithoutSession(!app.phone.models.installed().isEmpty(), prefs.offline())) {
             // the model on the phone and its chats do not need the server: stay, and say how to sign in again
             if (!needSignIn) {
                 needSignIn = true;
@@ -1241,6 +1241,21 @@ public final class MainActivity extends Activity implements MessageView.Host, Vo
     void signOut() {
         call("POST", "/api/logout", null, ok -> {
             prefs.setCookie(null);
+            if (OfflineGate.usableWithoutSession(!app.phone.models.installed().isEmpty(), prefs.offline())) {
+                // the model on the phone, its files and its chats stay: stay in the app, signed out
+                needSignIn = true;
+                serverChats = new JSONArray();
+                mergeChats();
+                sending = false;
+                if (live != null && !live.onPhone) {
+                    stopFollowing();
+                    app.voice.hush();
+                    live = null;
+                }
+                renderAll();
+                renderStatus();
+                return;
+            }
             openSetup("Signed out.");
         }, null);
     }

@@ -103,7 +103,13 @@ final class Api {
         return clientCertFactory;
     }
 
+    /** Whether a server address is set. Without one, nothing is sent anywhere. */
+    boolean hasServer() {
+        return !prefs.server().isEmpty();
+    }
+
     private HttpURLConnection open(String method, String path, int readTimeoutMs) throws IOException {
+        if (!hasServer()) throw new IOException("No server is set.");
         HttpURLConnection c = (HttpURLConnection) new URL(prefs.server() + path).openConnection();
         SSLSocketFactory f = factory();
         if (f != null && c instanceof HttpsURLConnection) ((HttpsURLConnection) c).setSSLSocketFactory(f);
@@ -212,6 +218,7 @@ final class Api {
 
     /** Says in plain words why the server could not be reached. */
     static Failure unreachable(IOException e) {
+        if ("No server is set.".equals(e.getMessage())) return new Failure(0, "No server is set.", null);
         String detail = (e.getMessage() + " " + e.getCause()).toUpperCase(Locale.ROOT);
         String text;
         if (e instanceof UnknownHostException) {

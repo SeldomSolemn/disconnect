@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds and signs the Android app without Gradle: aapt2 -> javac -> d8 -> zipalign -> apksigner.
-#   ./build.sh            -> build/qwen-chat-<version>.apk   (intermediate files: build/work)
+#   ./build.sh            -> build/disconnect-<version>.apk   (intermediate files: build/work)
 #   ./build.sh --native   build the libraries of the on-device model first (build-native.sh), then the app
 # The app runs a model on the phone itself with llama.cpp. Its libraries (build/native/lib/arm64-v8a/*.so) go
 # into the APK when they have been built; without them the app is built all the same, and says on the phone
@@ -80,7 +80,7 @@ zipalign -f "${PAGES[@]}" 4 "$OUT/unsigned.apk" "$OUT/aligned.apk" 2>/dev/null |
   PAGES=(-p)
   zipalign -f "${PAGES[@]}" 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
 }
-APK="$DIST/qwen-chat-$NAME$SUFFIX.apk"
+APK="$DIST/disconnect-$NAME$SUFFIX.apk"
 apksigner sign --ks "$KS" --ks-pass "file:$KSPASS" --ks-key-alias app --out "$APK" "$OUT/aligned.apk"
 apksigner verify "$APK"
 zipalign -c "${PAGES[@]}" 4 "$APK" >/dev/null || { echo "the signed APK is not aligned"; exit 1; }

@@ -9,7 +9,7 @@ set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")/.."
 source ./env.sh
 NAME=$(sed -n 's/.*NAME = "\(.*\)";/\1/p' src/com/seldomsolemn/disconnect/Version.java)
-APK=build/qwen-chat-$NAME.apk
+APK=build/disconnect-$NAME.apk
 [ -f "$APK" ] && [ -d build/work/classes ] || { echo "Build the app first: ./build.sh" >&2; exit 1; }
 OUT=build/work/tools-json
 rm -rf "$OUT"; mkdir -p "$OUT/classes"

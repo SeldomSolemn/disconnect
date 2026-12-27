@@ -47,7 +47,7 @@ Runs on Android 8.0 and later. Tested on Android 15 (emulator, stock AOSP image)
 Needs a JDK (17 or newer) and three parts of the Android SDK: `platforms;android-36`,
 `build-tools;36.1.0`, `platform-tools`. `env.sh` holds the paths; set `JAVA_HOME` to the JDK and, if the SDK is not in `~/Android/Sdk`, `ANDROID_SDK_ROOT`. The signing key and its password never live in this repository.
 
-    ./build.sh          # -> build/qwen-chat-<version>.apk, signed
+    ./build.sh          # -> build/disconnect-<version>.apk, signed
 
 The first build creates the signing key in `$QWEN_CHAT_KEYDIR` (default `~/.config/qwen-chat/android/`; set the variable to keep it elsewhere) (`signing.p12` and its
 password file). Keep a copy of both: Android only installs an update over the app when it is signed
@@ -233,7 +233,7 @@ there is no Tilly in it. (The converter did not run with Python 3.14 here; 3.12 
 
 Over USB with debugging turned on:
 
-    adb install -r build/qwen-chat-<version>.apk
+    adb install -r build/disconnect-<version>.apk
 
 Or copy the APK to the phone and open it there; Android asks once to allow installs from the app
 used to open it.
@@ -491,7 +491,7 @@ The emulator reaches a gateway on the build machine the same way (`adb reverse`)
 and client-certificate path against a throwaway proxy whose certificate no phone trusts, make a
 test build that also trusts that one certificate authority:
 
-    QWEN_CHAT_TEST_CA=/path/to/test-ca.crt ./build.sh     # -> build/qwen-chat-<version>-test.apk
+    QWEN_CHAT_TEST_CA=/path/to/test-ca.crt ./build.sh     # -> build/disconnect-<version>-test.apk
 
 That build is debuggable and is not meant for the phone.
 

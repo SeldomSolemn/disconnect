@@ -339,7 +339,7 @@ final class Phone {
     void syncMemory() {
         io.execute(() -> {
             try {
-                if (app.memory.sync(app.api)) main.post(this::scheduleWarm);
+                if (app.api.hasServer() && app.memory.sync(app.api)) main.post(this::scheduleWarm);
             } catch (Api.Failure failure) {
                 // no connection, or a server from before memory: the copy stays as it is
             }
