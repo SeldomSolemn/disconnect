@@ -1,9 +1,9 @@
-package local.qwenchat;
+package com.seldomsolemn.disconnect;
 
 import java.util.Arrays;
 import java.util.List;
 
-/** Tries the voices page's list of voices, their words and the search and filters: javac, then java local.qwenchat.VoiceCatalogTest */
+/** Tries the voices page's list of voices, their words and the search and filters: javac, then java com.seldomsolemn.disconnect.VoiceCatalogTest */
 public final class VoiceCatalogTest {
     private static int failures, checks;
 

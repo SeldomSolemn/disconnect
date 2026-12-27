@@ -1,6 +1,6 @@
-package local.qwenchat;
+package com.seldomsolemn.disconnect;
 
-/** Tries {@link Meant} on this computer: javac, then java local.qwenchat.MeantTest */
+/** Tries {@link Meant} on this computer: javac, then java com.seldomsolemn.disconnect.MeantTest */
 public final class MeantTest {
     private static int failures;
 

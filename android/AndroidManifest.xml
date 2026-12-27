@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="local.qwenchat">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.seldomsolemn.disconnect">
 
     <!-- to your chat server. The one other place the app itself connects to is open-meteo.com, for the weather tool
          of the model on the phone, when you allow a call of it: the place asked about is sent, or the phone's
@@ -107,7 +107,7 @@
             android:exported="true"
             android:theme="@style/Assist"
             android:launchMode="singleTask"
-            android:taskAffinity="local.qwenchat.assist"
+            android:taskAffinity="com.seldomsolemn.disconnect.assist"
             android:excludeFromRecents="true"
             android:windowSoftInputMode="adjustResize|stateAlwaysVisible"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode">

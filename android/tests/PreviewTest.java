@@ -1,6 +1,6 @@
-package local.qwenchat;
+package com.seldomsolemn.disconnect;
 
-/** Tries the line a sample of a voice says: javac, then java local.qwenchat.PreviewTest */
+/** Tries the line a sample of a voice says: javac, then java com.seldomsolemn.disconnect.PreviewTest */
 public final class PreviewTest {
     private static int failures, checks;
 

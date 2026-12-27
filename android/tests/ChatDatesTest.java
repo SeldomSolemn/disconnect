@@ -1,9 +1,9 @@
-package local.qwenchat;
+package com.seldomsolemn.disconnect;
 
 import java.util.Calendar;
 import java.util.TimeZone;
 
-/** Tries {@link ChatDates} on this computer: javac, then java local.qwenchat.ChatDatesTest */
+/** Tries {@link ChatDates} on this computer: javac, then java com.seldomsolemn.disconnect.ChatDatesTest */
 public final class ChatDatesTest {
     private static int failures;
 

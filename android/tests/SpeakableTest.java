@@ -1,9 +1,9 @@
-package local.qwenchat;
+package com.seldomsolemn.disconnect;
 
 import java.util.ArrayList;
 import java.util.List;
 
-/** Tries {@link Speakable} on this computer: javac, then java local.qwenchat.SpeakableTest */
+/** Tries {@link Speakable} on this computer: javac, then java com.seldomsolemn.disconnect.SpeakableTest */
 public final class SpeakableTest {
     private static int failures;
 

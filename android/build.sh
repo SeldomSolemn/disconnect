@@ -23,8 +23,8 @@ done
 
 MIN_SDK=26      # Android 8.0
 TARGET_SDK=34
-NAME=$(sed -n 's/.*NAME = "\(.*\)";/\1/p' src/local/qwenchat/Version.java)
-CODE=$(sed -n 's/.*CODE = \([0-9]*\);/\1/p' src/local/qwenchat/Version.java)
+NAME=$(sed -n 's/.*NAME = "\(.*\)";/\1/p' src/com/seldomsolemn/disconnect/Version.java)
+CODE=$(sed -n 's/.*CODE = \([0-9]*\);/\1/p' src/com/seldomsolemn/disconnect/Version.java)
 DIST=build
 OUT=$DIST/work
 rm -rf "$OUT"; mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex"

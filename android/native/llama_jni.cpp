@@ -1,4 +1,4 @@
-// The bridge between local.qwenchat.LocalLlama and engine.cpp. Text crosses as UTF-8 bytes in both
+// The bridge between com.seldomsolemn.disconnect.LocalLlama and engine.cpp. Text crosses as UTF-8 bytes in both
 // directions (jni_bytes.h).
 
 #include "engine.h"
@@ -51,27 +51,27 @@ struct sink {
 
 extern "C" {
 
-JNIEXPORT void JNICALL Java_local_qwenchat_LocalLlama_nativeInit(JNIEnv * env, jclass, jbyteArray backend_dir) {
+JNIEXPORT void JNICALL Java_com_seldomsolemn_disconnect_LocalLlama_nativeInit(JNIEnv * env, jclass, jbyteArray backend_dir) {
     disconnect::init(text_of(env, backend_dir));
 }
 
-JNIEXPORT jbyteArray JNICALL Java_local_qwenchat_LocalLlama_nativeLoad(JNIEnv * env, jclass, jbyteArray path, jint n_ctx, jint n_threads) {
+JNIEXPORT jbyteArray JNICALL Java_com_seldomsolemn_disconnect_LocalLlama_nativeLoad(JNIEnv * env, jclass, jbyteArray path, jint n_ctx, jint n_threads) {
     return bytes_of(env, disconnect::load(text_of(env, path), n_ctx, n_threads));
 }
 
-JNIEXPORT void JNICALL Java_local_qwenchat_LocalLlama_nativeUnload(JNIEnv *, jclass) {
+JNIEXPORT void JNICALL Java_com_seldomsolemn_disconnect_LocalLlama_nativeUnload(JNIEnv *, jclass) {
     disconnect::unload();
 }
 
-JNIEXPORT jboolean JNICALL Java_local_qwenchat_LocalLlama_nativeIsLoaded(JNIEnv *, jclass) {
+JNIEXPORT jboolean JNICALL Java_com_seldomsolemn_disconnect_LocalLlama_nativeIsLoaded(JNIEnv *, jclass) {
     return disconnect::is_loaded() ? JNI_TRUE : JNI_FALSE;
 }
 
-JNIEXPORT jbyteArray JNICALL Java_local_qwenchat_LocalLlama_nativeStats(JNIEnv * env, jclass) {
+JNIEXPORT jbyteArray JNICALL Java_com_seldomsolemn_disconnect_LocalLlama_nativeStats(JNIEnv * env, jclass) {
     return bytes_of(env, disconnect::stats());
 }
 
-JNIEXPORT jbyteArray JNICALL Java_local_qwenchat_LocalLlama_nativeGenerate(JNIEnv * env, jclass, jbyteArray prompt, jfloat temp, jfloat top_p,
+JNIEXPORT jbyteArray JNICALL Java_com_seldomsolemn_disconnect_LocalLlama_nativeGenerate(JNIEnv * env, jclass, jbyteArray prompt, jfloat temp, jfloat top_p,
                                                                            jint max_tokens, jobject target) {
     sink out(env, target);
     if (out.broken) {
@@ -82,7 +82,7 @@ JNIEXPORT jbyteArray JNICALL Java_local_qwenchat_LocalLlama_nativeGenerate(JNIEn
     return out.broken ? nullptr : bytes_of(env, result);
 }
 
-JNIEXPORT jbyteArray JNICALL Java_local_qwenchat_LocalLlama_nativeChat(JNIEnv * env, jclass, jbyteArray messages, jbyteArray tools, jboolean thinking,
+JNIEXPORT jbyteArray JNICALL Java_com_seldomsolemn_disconnect_LocalLlama_nativeChat(JNIEnv * env, jclass, jbyteArray messages, jbyteArray tools, jboolean thinking,
                                                                        jfloat temp, jfloat top_p, jint max_tokens, jobject target) {
     sink out(env, target);
     if (out.broken) {
@@ -93,23 +93,23 @@ JNIEXPORT jbyteArray JNICALL Java_local_qwenchat_LocalLlama_nativeChat(JNIEnv * 
     return out.broken ? nullptr : bytes_of(env, result);
 }
 
-JNIEXPORT jbyteArray JNICALL Java_local_qwenchat_LocalLlama_nativeTemplate(JNIEnv * env, jclass, jbyteArray messages, jbyteArray tools, jboolean thinking) {
+JNIEXPORT jbyteArray JNICALL Java_com_seldomsolemn_disconnect_LocalLlama_nativeTemplate(JNIEnv * env, jclass, jbyteArray messages, jbyteArray tools, jboolean thinking) {
     return bytes_of(env, disconnect::apply_template(text_of(env, messages), text_of(env, tools), thinking == JNI_TRUE));
 }
 
-JNIEXPORT jbyteArray JNICALL Java_local_qwenchat_LocalLlama_nativeWarm(JNIEnv * env, jclass, jbyteArray system, jbyteArray tools, jboolean thinking) {
+JNIEXPORT jbyteArray JNICALL Java_com_seldomsolemn_disconnect_LocalLlama_nativeWarm(JNIEnv * env, jclass, jbyteArray system, jbyteArray tools, jboolean thinking) {
     return bytes_of(env, disconnect::warm(text_of(env, system), text_of(env, tools), thinking == JNI_TRUE));
 }
 
-JNIEXPORT void JNICALL Java_local_qwenchat_LocalLlama_nativeCancelWarm(JNIEnv *, jclass) {
+JNIEXPORT void JNICALL Java_com_seldomsolemn_disconnect_LocalLlama_nativeCancelWarm(JNIEnv *, jclass) {
     disconnect::cancel_warm();
 }
 
-JNIEXPORT void JNICALL Java_local_qwenchat_LocalLlama_nativeCancel(JNIEnv *, jclass) {
+JNIEXPORT void JNICALL Java_com_seldomsolemn_disconnect_LocalLlama_nativeCancel(JNIEnv *, jclass) {
     disconnect::cancel();
 }
 
-JNIEXPORT void JNICALL Java_local_qwenchat_LocalLlama_nativeResume(JNIEnv * /* env */, jclass /* cls */) {
+JNIEXPORT void JNICALL Java_com_seldomsolemn_disconnect_LocalLlama_nativeResume(JNIEnv * /* env */, jclass /* cls */) {
     disconnect::resume();
 }
 

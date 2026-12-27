@@ -1,8 +1,8 @@
-package local.qwenchat;
+package com.seldomsolemn.disconnect;
 
 /**
  * Tries {@link Turns} on this computer, with the messages the voice server sends in the order it sends them:
- * javac -d /tmp/t src/local/qwenchat/Turns.java tests/TurnsTest.java && java -cp /tmp/t local.qwenchat.TurnsTest
+ * javac -d /tmp/t src/com/seldomsolemn/disconnect/Turns.java tests/TurnsTest.java && java -cp /tmp/t com.seldomsolemn.disconnect.TurnsTest
  */
 public final class TurnsTest {
     private static int failures, checks;

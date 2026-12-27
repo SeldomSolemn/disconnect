@@ -1,4 +1,4 @@
-package local.qwenchat;
+package com.seldomsolemn.disconnect;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -8,7 +8,7 @@ import java.util.List;
 
 /**
  * Tries {@link Memory} on this computer:
- * javac -d /tmp/t src/local/qwenchat/Memory.java tests/MemoryTest.java && java -cp /tmp/t local.qwenchat.MemoryTest
+ * javac -d /tmp/t src/com/seldomsolemn/disconnect/Memory.java tests/MemoryTest.java && java -cp /tmp/t com.seldomsolemn.disconnect.MemoryTest
  */
 public final class MemoryTest {
     private static int failures, checks;

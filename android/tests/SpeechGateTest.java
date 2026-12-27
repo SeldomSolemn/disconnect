@@ -1,4 +1,4 @@
-package local.qwenchat;
+package com.seldomsolemn.disconnect;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -8,7 +8,7 @@ import java.nio.file.Paths;
 import java.util.Random;
 
 /**
- * Tries {@link SpeechGate} on this computer: javac, then java local.qwenchat.SpeechGateTest [recording.wav]
+ * Tries {@link SpeechGate} on this computer: javac, then java com.seldomsolemn.disconnect.SpeechGateTest [recording.wav]
  * With a recording (16 kHz, mono, 16 bit) it also says where it finds the talking in it.
  */
 public final class SpeechGateTest {

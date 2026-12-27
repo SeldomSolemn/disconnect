@@ -58,7 +58,7 @@ removes its stored session and certificate.
 anything in it calls an Android API newer than the oldest supported version. After changing a colour run
 `python3 check-contrast.py`: text has to keep a contrast of 4.5 on every surface of every theme.
 
-For a new version raise `NAME` and `CODE` in `src/local/qwenchat/Version.java`.
+For a new version raise `NAME` and `CODE` in `src/com/seldomsolemn/disconnect/Version.java`.
 
 ### The on-device model's libraries
 
@@ -497,7 +497,7 @@ That build is debuggable and is not meant for the phone.
 
 ## Sources
 
-    src/local/qwenchat/
+    src/com/seldomsolemn/disconnect/
       App.java            shared objects (storage, network client)
       Api.java            HTTP calls, sign-in cookie, client certificate, the event stream of a reply
       Prefs.java          what the app remembers; encryption with the Android keystore
@@ -556,7 +556,7 @@ That build is debuggable and is not meant for the phone.
                           (MemoryTest tries Memory.java, the phone's side of the server's memory: Memory.java alone
                           decides what the model on the phone is given, MemoryStore.java keeps the copy that
                           GET /api/memory/sync brings, MemorySheet.java is Settings, Memory):
-                          javac -d /tmp/t src/local/qwenchat/Speakable.java tests/SpeakableTest.java && java -cp /tmp/t local.qwenchat.SpeakableTest
+                          javac -d /tmp/t src/com/seldomsolemn/disconnect/Speakable.java tests/SpeakableTest.java && java -cp /tmp/t com.seldomsolemn.disconnect.SpeakableTest
                           (likewise SpeechGate, Turns, ChatDates, WeatherPlace, When, Names, Meant)
                           tool-requests.txt, tools-json.sh: see "Tools for the phone's model" under Build
     res/                  colours (light and dark), icons, network and backup rules

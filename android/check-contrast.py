@@ -38,7 +38,7 @@ def darker(c, by):
 light = resources("values")
 dark = {**light, **resources("values-night")}
 themes = {"Indigo": ({}, {})}
-java = (HERE / "src/local/qwenchat/Theme.java").read_text()
+java = (HERE / "src/com/seldomsolemn/disconnect/Theme.java").read_text()
 for name, body in re.findall(r"static final int\[\]\[\] (\w+) = \{(.*?)\};", java, re.S):
     rows = [re.findall(r"0xFF(\w{6})", row) for row in re.findall(r"\{([^{}]+)\}", body)]
     if len(rows) != 2 or any(len(row) != len(ROLES) for row in rows):

@@ -1,10 +1,10 @@
-package local.qwenchat;
+package com.seldomsolemn.disconnect;
 
 import java.util.Calendar;
 import java.util.Locale;
 import java.util.TimeZone;
 
-/** Tries {@link When} on this computer: javac, then java local.qwenchat.WhenTest */
+/** Tries {@link When} on this computer: javac, then java com.seldomsolemn.disconnect.WhenTest */
 public final class WhenTest {
     private static int failures;
 

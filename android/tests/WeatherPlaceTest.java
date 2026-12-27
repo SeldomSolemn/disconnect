@@ -1,6 +1,6 @@
-package local.qwenchat;
+package com.seldomsolemn.disconnect;
 
-/** Tries {@link WeatherPlace} on this computer: javac, then java local.qwenchat.WeatherPlaceTest */
+/** Tries {@link WeatherPlace} on this computer: javac, then java com.seldomsolemn.disconnect.WeatherPlaceTest */
 public final class WeatherPlaceTest {
     private static int failures;
 

@@ -18,6 +18,18 @@ Companion project: the llama.cpp build and patches this was developed against (S
 https://github.com/SeldomSolemn/SolemnLlama
 Project page: https://seldomsolemn.com/products/disconnect
 
+## Quickstart
+
+### Android app
+
+1. Download the APK from [GitHub Releases](https://github.com/SeldomSolemn/disconnect/releases/latest) and open it on the phone. Android asks once to allow installs from the app used to open it. Needs Android 8.0 or later on a 64-bit ARM phone.
+2. The first start asks for a server address and password. The app has no way past that screen until a model is on the phone, so sign in to your gateway once (see "Quick start" below for the gateway).
+3. To run a model on the phone itself: tap the model's name at the top, open the *This phone* tab, and download one of the models your server offers, or use "Import a .gguf file" for one already on the phone. Choose *This phone*. Chats with that model are kept on the phone and work with no connection, in flight mode as well.
+
+### Desktop server (optional)
+
+Point the app at your gateway, which sits in front of your llama-server. The gateway listens on loopback; reach it through your own reverse proxy with TLS, and do not expose the plain port to the internet. Voice mode also needs the duplex server (`duplex/`). Setup of the gateway, the proxy and the phone models is described below and in [android/README.md](android/README.md).
+
 ## Mission
 
 Every person has a right to knowledge. Disconnect works toward open, accessible, privacy-focused AI

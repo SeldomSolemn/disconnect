@@ -1,4 +1,4 @@
-// The bridge between local.qwenchat.LocalVoice and voice.cpp. Text crosses as UTF-8 bytes (jni_bytes.h), sound
+// The bridge between com.seldomsolemn.disconnect.LocalVoice and voice.cpp. Text crosses as UTF-8 bytes (jni_bytes.h), sound
 // as arrays of floats.
 
 #include "jni_bytes.h"
@@ -56,19 +56,19 @@ struct sound_sink {
 
 extern "C" {
 
-JNIEXPORT jbyteArray JNICALL Java_local_qwenchat_LocalVoice_nativeSttLoad(JNIEnv * env, jclass, jbyteArray path) {
+JNIEXPORT jbyteArray JNICALL Java_com_seldomsolemn_disconnect_LocalVoice_nativeSttLoad(JNIEnv * env, jclass, jbyteArray path) {
     return bytes_of(env, voice::stt_load(text_of(env, path)));
 }
 
-JNIEXPORT void JNICALL Java_local_qwenchat_LocalVoice_nativeSttUnload(JNIEnv *, jclass) {
+JNIEXPORT void JNICALL Java_com_seldomsolemn_disconnect_LocalVoice_nativeSttUnload(JNIEnv *, jclass) {
     voice::stt_unload();
 }
 
-JNIEXPORT jboolean JNICALL Java_local_qwenchat_LocalVoice_nativeSttLoaded(JNIEnv *, jclass) {
+JNIEXPORT jboolean JNICALL Java_com_seldomsolemn_disconnect_LocalVoice_nativeSttLoaded(JNIEnv *, jclass) {
     return voice::stt_loaded() ? JNI_TRUE : JNI_FALSE;
 }
 
-JNIEXPORT jbyteArray JNICALL Java_local_qwenchat_LocalVoice_nativeSttTranscribe(JNIEnv * env, jclass, jfloatArray samples, jint n) {
+JNIEXPORT jbyteArray JNICALL Java_com_seldomsolemn_disconnect_LocalVoice_nativeSttTranscribe(JNIEnv * env, jclass, jfloatArray samples, jint n) {
     std::vector<float> sound;
     if (samples != nullptr && n > 0) {
         const jsize have = env->GetArrayLength(samples);
@@ -78,27 +78,27 @@ JNIEXPORT jbyteArray JNICALL Java_local_qwenchat_LocalVoice_nativeSttTranscribe(
     return bytes_of(env, voice::stt_transcribe(sound.data(), sound.size()));
 }
 
-JNIEXPORT void JNICALL Java_local_qwenchat_LocalVoice_nativeSttCancel(JNIEnv *, jclass) {
+JNIEXPORT void JNICALL Java_com_seldomsolemn_disconnect_LocalVoice_nativeSttCancel(JNIEnv *, jclass) {
     voice::stt_cancel();
 }
 
-JNIEXPORT jbyteArray JNICALL Java_local_qwenchat_LocalVoice_nativeTtsLoad(JNIEnv * env, jclass, jbyteArray model, jbyteArray voices) {
+JNIEXPORT jbyteArray JNICALL Java_com_seldomsolemn_disconnect_LocalVoice_nativeTtsLoad(JNIEnv * env, jclass, jbyteArray model, jbyteArray voices) {
     return bytes_of(env, voice::tts_load(text_of(env, model), text_of(env, voices)));
 }
 
-JNIEXPORT void JNICALL Java_local_qwenchat_LocalVoice_nativeTtsUnload(JNIEnv *, jclass) {
+JNIEXPORT void JNICALL Java_com_seldomsolemn_disconnect_LocalVoice_nativeTtsUnload(JNIEnv *, jclass) {
     voice::tts_unload();
 }
 
-JNIEXPORT jboolean JNICALL Java_local_qwenchat_LocalVoice_nativeTtsLoaded(JNIEnv *, jclass) {
+JNIEXPORT jboolean JNICALL Java_com_seldomsolemn_disconnect_LocalVoice_nativeTtsLoaded(JNIEnv *, jclass) {
     return voice::tts_loaded() ? JNI_TRUE : JNI_FALSE;
 }
 
-JNIEXPORT jbyteArray JNICALL Java_local_qwenchat_LocalVoice_nativeTtsInfo(JNIEnv * env, jclass) {
+JNIEXPORT jbyteArray JNICALL Java_com_seldomsolemn_disconnect_LocalVoice_nativeTtsInfo(JNIEnv * env, jclass) {
     return bytes_of(env, voice::tts_info());
 }
 
-JNIEXPORT jbyteArray JNICALL Java_local_qwenchat_LocalVoice_nativeTtsSpeak(JNIEnv * env, jclass, jbyteArray text, jbyteArray name, jobject target) {
+JNIEXPORT jbyteArray JNICALL Java_com_seldomsolemn_disconnect_LocalVoice_nativeTtsSpeak(JNIEnv * env, jclass, jbyteArray text, jbyteArray name, jobject target) {
     sound_sink out(env, target);
     if (out.broken) {
         return nullptr;
@@ -108,7 +108,7 @@ JNIEXPORT jbyteArray JNICALL Java_local_qwenchat_LocalVoice_nativeTtsSpeak(JNIEn
     return out.broken ? nullptr : bytes_of(env, result);
 }
 
-JNIEXPORT void JNICALL Java_local_qwenchat_LocalVoice_nativeTtsCancel(JNIEnv *, jclass) {
+JNIEXPORT void JNICALL Java_com_seldomsolemn_disconnect_LocalVoice_nativeTtsCancel(JNIEnv *, jclass) {
     voice::tts_cancel();
 }
 

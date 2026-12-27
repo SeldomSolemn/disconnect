@@ -1,4 +1,4 @@
-package local.qwenchat;
+package com.seldomsolemn.disconnect;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
