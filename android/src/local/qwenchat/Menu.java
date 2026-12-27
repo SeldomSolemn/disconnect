@@ -1,6 +1,7 @@
 package local.qwenchat;
 
 import android.content.Context;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.ImageView;
@@ -83,8 +84,6 @@ final class Menu {
         window.setWidth(Math.min(most, wide));
         rows.measure(View.MeasureSpec.makeMeasureSpec(window.getWidth(), View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
         int height = rows.getMeasuredHeight(), gap = Ui.dp(c, 4);
-        int[] at = new int[2];
-        anchor.getLocationInWindow(at);
         android.graphics.Rect seen = new android.graphics.Rect();
         anchor.getWindowVisibleDisplayFrame(seen);
         int[] screen = new int[2];
@@ -93,7 +92,12 @@ final class Menu {
         boolean up = height > below && above > below;
         int tall = Math.min(height, Math.max(Ui.dp(c, 96), up ? above : below));
         window.setHeight(tall);
-        window.showAsDropDown(anchor, end ? anchor.getWidth() - window.getWidth() : 0, up ? -anchor.getHeight() - tall - gap : gap);
+        int w = window.getWidth(), pad = Ui.dp(c, 12);
+        int x = end ? screen[0] + anchor.getWidth() - w : screen[0];
+        x = Math.max(seen.left + pad, Math.min(x, seen.right - w - pad));
+        int y = up ? screen[1] - tall - gap : screen[1] + anchor.getHeight() + gap;
+        y = Math.max(seen.top + gap, Math.min(y, seen.bottom - tall - gap));
+        window.showAtLocation(anchor, Gravity.NO_GRAVITY, x, y);
     }
 
     private int wants(View v) {
